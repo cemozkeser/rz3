@@ -10,6 +10,31 @@ using Rz2;
 
 namespace Rz3
 {
+    // One lighting zone as the mouse stores it: the effect record exactly as written (effect,
+    // params, colour) plus the brightness that belongs with it.
+    public class RgbState
+    {
+        public byte[] Payload = new byte[0];
+        public int Brightness = -1;
+
+        public RgbState Copy()
+        {
+            RgbState s = new RgbState();
+            s.Payload = Payload == null ? new byte[0] : (byte[])Payload.Clone();
+            s.Brightness = Brightness;
+            return s;
+        }
+    }
+
+    // A named colour/effect combination. Payload is a device effect record, so a preset restores
+    // byte for byte what was saved - direction, speed and colour included.
+    public class RgbPreset
+    {
+        public string Name = "";
+        public byte[] Payload = new byte[0];
+        public int Brightness = 80;
+    }
+
     public class MainForm : Form
     {
         RzDevice _dev;
@@ -43,11 +68,45 @@ namespace Rz3
         Button _clearToggle;
         NumericUpDown _debounce;
         Label _btnBanner, _profBanner, _currentLbl;
+        // Clutch DPI is not a settings block: it is the clutch button's own mapping record, so
+        // the field has to show which record it is editing (profile + layer) at all times.
+        Label _clutchState;
         int _activeProfile = -1;
-        TrackBar _effBright;
         NumericUpDown _effRate;
         Button _colorBtn;
         Color _effectColor = Color.Cyan;
+        // ---- lighting (per profile; see docs/RGB-MEKENIZMA.md) ----
+        // The firmware keeps one lighting record per onboard profile and addresses it with the
+        // first argument of every lighting command (0 = live only, 1..5 = that profile).
+        Label _rgbEditing, _rgbStatus, _rgbBanner;
+        ComboBox _rgbPreset;
+        TextBox _rgbPresetName;
+        CheckBox _rgbOverride, _rgbLive;
+        System.Windows.Forms.Timer _rgbTimer;
+        readonly Dictionary<byte, Dictionary<byte, RgbState>> _rgbDesired = new Dictionary<byte, Dictionary<byte, RgbState>>();
+        readonly List<RgbPreset> _rgbPresets = new List<RgbPreset>();
+        bool _rgbLoading;
+        bool _rgbOverrideSaved;   // loaded before the Lighting page exists
+        bool _rgbBattSaved;       // ditto, for the battery-colour checkbox
+        bool _quietApply;         // headless tests must not open dialogs
+        // ---- battery colours: the mouse's own charge state drives a colour ramp, the same idea
+        // as OpenRGB's Hardware Sync, but the sensor is the mouse's battery instead of the CPU ----
+        CheckBox _rgbBattOn;
+        Button _battBtnCharge, _battBtnFull, _battBtnHigh, _battBtnMid, _battBtnLow;
+        NumericUpDown _battBright, _battMidPct, _battLowPct;
+        Label _battStatus;
+        CheckBox _battZoneWheel, _battZoneLogo, _battZoneBase, _battGrad;
+        int _battZoneMask = 7;        // bit0 scroll wheel, bit1 logo, bit2 base light
+        bool _battGradient = true;    // blend between the state colours instead of jumping
+        readonly Dictionary<string, byte[]> _battColours = new Dictionary<string, byte[]>();
+        int _battBrightness = 85;
+        int _battMidThreshold = 60;
+        int _battLowThreshold = 20;
+        string _battApplied = "";
+        DateTime _battAppliedAt = DateTime.MinValue;
+        // Zones the firmware exposes (0F/80 reports 01, 04, 0A). Zone 0 writes "all" but cannot
+        // be read back, so every read walks these three.
+        static readonly byte[] LightZones = { 0x01, 0x04, 0x0A };
         TextBox _rawOut, _rawArgs, _nameBox;
         ComboBox _rawCls, _rawCmd;
         System.Windows.Forms.Timer _battTimer;
@@ -106,6 +165,7 @@ namespace Rz3
             LoadRateCal();
             LoadHostTable();
             LoadPowerPolicy();
+            LoadRgbConfig();
 
             _tabs = new TabControl { Dock = DockStyle.Fill };
             _tabs.TabPages.Add(BuildProfilesPage());
@@ -493,6 +553,19 @@ namespace Rz3
                 try { CheckLowBatteryBalloon(); } catch { }
             };
             _pwTimer.Start();
+
+            // Lighting dominance: cheap poll of the live LEDs so another RGB program cannot keep
+            // Rz3's colour off for more than a tick or two. The battery colour rides on the same
+            // timer: after the mouse wakes from sleep the firmware restores the profile's colour,
+            // and a 2 s cadence gets the battery colour back before the user notices.
+            _rgbTimer = new System.Windows.Forms.Timer();
+            _rgbTimer.Interval = 2000;
+            _rgbTimer.Tick += delegate
+            {
+                try { RgbOverrideTick(); } catch { }
+                try { BatteryColourTick(); } catch { }
+            };
+            _rgbTimer.Start();
         }
 
 
@@ -672,7 +745,7 @@ namespace Rz3
             }
 
             _hsMode = new CheckBox { Text = "Edit Hypershift layer (the checkbox in the row marks the record as Hypershift)", Dock = DockStyle.Top, Height = 24 };
-            _hsMode.CheckedChanged += delegate { _mode = (byte)(_hsMode.Checked ? 1 : 0); LoadMappings(); };
+            _hsMode.CheckedChanged += delegate { _mode = (byte)(_hsMode.Checked ? 1 : 0); LoadMappings(); RefreshClutchField(); };
             p.Controls.Add(t);
             p.Controls.Add(_hsMode);
             p.Controls.Add(_btnBanner);
@@ -685,12 +758,22 @@ namespace Rz3
         {
             TabPage p = new TabPage("Profile settings");
             TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(12) };
-            for (int i = 0; i < 11; i++) t.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            for (int i = 0; i < 12; i++) t.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
             _dpi = new NumericUpDown { Minimum = 100, Maximum = 35000, Value = 1000, Increment = 100, Width = 120 };
             _clutchDpi = new NumericUpDown { Minimum = 100, Maximum = 35000, Value = 400, Increment = 50, Width = 120 };
+            // The clutch value only exists inside the clutch button's mapping record. Editing the
+            // number used to change nothing on the device unless the row was also marked dirty
+            // on the Buttons tab, so the field silently reverted on the next read. Editing it is
+            // a mapping change, so say so and let the normal write path carry it.
+            _clutchDpi.ValueChanged += delegate
+            {
+                if (_loading) return;
+                int ci = ClutchIndex;
+                if (ci >= 0) _dirty[ci] = true;
+            };
             // Polling rates are the firmware's own enum (100..1000) plus the high-speed family
             // (2000..8000) when this unit answers the HyperPolling command. Filled on connect.
             _poll = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
@@ -702,27 +785,38 @@ namespace Rz3
             AddRow(t, 0, "", _dpi);
             t.Controls.Remove(t.GetControlFromPosition(0, 0));
             t.Controls.Add(_dpiLabel, 0, 0);
+            _clutchState = new Label
+            {
+                AutoSize = false,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = SystemColors.GrayText,
+                AutoEllipsis = true
+            };
             AddRow(t, 1, "Clutch DPI", _clutchDpi);
-            AddRow(t, 2, "Polling rate (Hz)", _poll);
-            AddRow(t, 3, "Debounce (ms, rejected by this firmware)", _debounce);
+            AddRow(t, 2, "", _clutchState);
+            AddRow(t, 3, "Polling rate (Hz)", _poll);
+            AddRow(t, 4, "Debounce (ms, rejected by this firmware)", _debounce);
 
             Label note = new Label
             {
                 Dock = DockStyle.Fill,
                 Text = "Read from and written to the selected profile only. The mouse keeps DPI and polling " +
-                       "per profile, so no activation is needed; the active profile is not touched."
+                       "per profile, so no activation is needed; the active profile is not touched. " +
+                       "Clutch DPI is the clutch button's own assignment in the same profile and layer; " +
+                       "Apply writes that record and reads it back."
             };
-            t.Controls.Add(note, 1, 4);
+            t.Controls.Add(note, 1, 5);
 
             Button b = new Button { Text = "Apply profile settings", Width = 200, Height = 26 };
             b.Click += delegate { ApplyProfileSettings(); };
-            t.Controls.Add(new Label { Text = "" }, 0, 5);
-            t.Controls.Add(b, 1, 5);
+            t.Controls.Add(new Label { Text = "" }, 0, 6);
+            t.Controls.Add(b, 1, 6);
 
             Button cyc = new Button { Text = "Assign bottom profile button: cycle profiles", Width = 340, Height = 26 };
             cyc.Click += delegate { AssignProfileCycle(); };
-            t.Controls.Add(new Label { Text = "" }, 0, 6);
-            t.Controls.Add(cyc, 1, 6);
+            t.Controls.Add(new Label { Text = "" }, 0, 7);
+            t.Controls.Add(cyc, 1, 7);
 
             Label cycNote = new Label
             {
@@ -730,13 +824,13 @@ namespace Rz3
                 Text = "The profile button carries one action, so plain Next stops at the last profile. " +
                        "The cycle variants wrap around; if the firmware ignores them, assign Next again."
             };
-            t.Controls.Add(cycNote, 1, 7);
+            t.Controls.Add(cycNote, 1, 8);
 
             // Polling is the one setting where "the device said OK" means nothing: the firmware
             // echoes back any id. Measuring reports per second is the only honest check, so the
             // measurement lives right next to the control.
             _pollIdLbl = new Label { Dock = DockStyle.Fill, Text = "", AutoEllipsis = true };
-            AddRow(t, 8, "Stored as", _pollIdLbl);
+            AddRow(t, 9, "Stored as", _pollIdLbl);
 
             FlowLayoutPanel mrow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
             Button m1 = MkButton("Measure current rate", delegate { MeasureCurrentRate(); });
@@ -745,8 +839,8 @@ namespace Rz3
             m2.Width = 130;
             mrow.Controls.Add(m1);
             mrow.Controls.Add(m2);
-            t.Controls.Add(new Label { Text = "Real reports/s", Dock = DockStyle.Fill }, 0, 9);
-            t.Controls.Add(mrow, 1, 9);
+            t.Controls.Add(new Label { Text = "Real reports/s", Dock = DockStyle.Fill }, 0, 10);
+            t.Controls.Add(mrow, 1, 10);
 
             Label rateNote = new Label
             {
@@ -754,7 +848,7 @@ namespace Rz3
                 Text = "Measurement counts real HID reports through Raw Input, so keep moving the mouse " +
                        "while it runs. A still mouse reports 0/s at every rate."
             };
-            t.Controls.Add(rateNote, 1, 10);
+            t.Controls.Add(rateNote, 1, 11);
 
             p.Controls.Add(t);
             _profBanner = Banner("Stored inside profile", true);
@@ -847,46 +941,246 @@ namespace Rz3
             return p;
         }
 
+        // Lighting belongs to the selected profile: the firmware keeps one record per onboard
+        // profile and switching profiles switches the colours (measured 01.12.2026).
         TabPage BuildLightingPage()
         {
             TabPage lp = new TabPage("Lighting");
+            // Two pages instead of one long one: the per-profile colour and the battery ramp are
+            // different jobs and used to be stacked into a single crowded table.
+            TabControl sub = new TabControl { Dock = DockStyle.Fill };
+            sub.TabPages.Add(BuildProfileColourPage());
+            sub.TabPages.Add(BuildBatteryColourPage());
+            lp.Controls.Add(sub);
+            _rgbBanner = Banner("Stored inside profile", true);
+            lp.Controls.Add(_rgbBanner);
+            FillPresetCombo();
+            return lp;
+        }
+
+        TabPage BuildProfileColourPage()
+        {
+            TabPage lp = new TabPage("Profile colour");
             TableLayoutPanel lt = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(12) };
             lt.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
             lt.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            for (int i = 0; i < 9; i++) lt.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            for (int i = 0; i < 13; i++) lt.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
 
+            _rgbEditing = new Label
+            {
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+                Text = "profile -"
+            };
             _zone = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
             _zone.Items.AddRange(new object[] { "All zones", "Scroll wheel", "Logo", "Base light (underglow)" });
-            _effect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
-            _effect.Items.AddRange(new object[] { "Off", "Static", "Breathing", "Spectrum", "Wave", "Reactive (unverified)", "Custom frame (single colour)" });
+            _zone.SelectedIndex = 0;
+            _zone.SelectedIndexChanged += delegate { if (!_rgbLoading) RefreshLightingTab(); };
+            _effect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
+            _effect.Items.AddRange(new object[] {
+                "Off", "Static colour", "Breathing (colour)", "Breathing (random)",
+                "Spectrum", "Wave", "Reactive (glow on click)", "Custom frame (single colour)" });
+            _effect.SelectedIndex = 1;
             _dir = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
             _dir.Items.AddRange(new object[] { "Left", "Right", "Down" });
+            _dir.SelectedIndex = 0;
             _effRate = new NumericUpDown { Minimum = 1, Maximum = 255, Value = 40, Width = 80 };
-            _effBright = new TrackBar { Minimum = 0, Maximum = 100, Value = 60, Width = 300, TickFrequency = 10 };
-            _bright = new TrackBar { Minimum = 0, Maximum = 100, Value = 35, Width = 300, TickFrequency = 10 };
+            _bright = new TrackBar { Minimum = 0, Maximum = 100, Value = 60, Width = 300, TickFrequency = 10 };
             _colorBtn = new Button { Text = "Colour...", Width = 120 };
             _colorBtn.Click += delegate
             {
                 ColorDialog d = new ColorDialog();
-                if (d.ShowDialog() == DialogResult.OK) { _effectColor = d.Color; _colorBtn.BackColor = d.Color; }
+                if (d.ShowDialog() == DialogResult.OK) SetColour(d.Color.R, d.Color.G, d.Color.B);
             };
-            AddRow(lt, 0, "Zone", _zone);
-            AddRow(lt, 1, "Effect", _effect);
-            AddRow(lt, 2, "Direction", _dir);
-            AddRow(lt, 3, "Rate", _effRate);
-            AddRow(lt, 4, "Brightness (all)", _bright);
-            AddRow(lt, 5, "Effect brightness", _effBright);
-            AddRow(lt, 6, "Static colour", _colorBtn);
-            Label ln = new Label { Dock = DockStyle.Fill, Text = "Effects are device-wide: switching profile does not change them." };
-            lt.Controls.Add(ln, 1, 8);
+            _rgbStatus = new Label { Dock = DockStyle.Fill, ForeColor = SystemColors.GrayText, AutoEllipsis = true };
+
+            AddRow(lt, 0, "Editing", _rgbEditing);
+            AddRow(lt, 1, "Zone", _zone);
+            AddRow(lt, 2, "Effect", _effect);
+            AddRow(lt, 3, "Wave direction", _dir);
+            AddRow(lt, 4, "Rate / speed", _effRate);
+            AddRow(lt, 5, "Brightness", _bright);
+            AddRow(lt, 6, "Colour", _colorBtn);
+
+            FlowLayoutPanel prow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            _rgbPreset = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 185 };
+            Button pa = MkButton("Apply preset", delegate { ApplyPreset(); });
+            pa.Width = 105;
+            _rgbPresetName = new TextBox { Width = 125, Margin = new Padding(8, 3, 3, 0) };
+            Button ps = MkButton("Save colour as preset", delegate { SavePresetFromUi(); });
+            ps.Width = 145;
+            prow.Controls.Add(_rgbPreset);
+            prow.Controls.Add(pa);
+            prow.Controls.Add(_rgbPresetName);
+            prow.Controls.Add(ps);
+            lt.Controls.Add(new Label { Text = "Presets", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 7);
+            lt.Controls.Add(prow, 1, 7);
+
+            _rgbOverride = new CheckBox
+            {
+                Dock = DockStyle.Fill,
+                Checked = _rgbOverrideSaved,
+                Text = "Keep this lighting - re-apply when another RGB program changes it"
+            };
+            _rgbOverride.CheckedChanged += delegate
+            {
+                if (_rgbLoading) return;
+                SaveRgbConfig();
+                _rgbStatus.Text = _rgbOverride.Checked
+                    ? "Dominant: the profile's applied lighting is re-asserted every 2 s (press Apply once to record it)."
+                    : "Dominant mode off - other RGB software may change the lighting freely.";
+            };
+            lt.Controls.Add(new Label { Text = "Dominant", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 8);
+            lt.Controls.Add(_rgbOverride, 1, 8);
+
+            _rgbLive = new CheckBox
+            {
+                Dock = DockStyle.Fill,
+                Text = "Live preview only - show the LEDs without storing it in the profile"
+            };
+            lt.Controls.Add(new Label { Text = "Preview", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 9);
+            lt.Controls.Add(_rgbLive, 1, 9);
+
             Button bl = new Button { Text = "Apply lighting", Width = 200, Height = 26 };
             bl.Click += delegate { ApplyLighting(); };
-            lt.Controls.Add(new Label { Text = "" }, 0, 7);
-            lt.Controls.Add(bl, 1, 7);
+            lt.Controls.Add(new Label { Text = "" }, 0, 10);
+            lt.Controls.Add(bl, 1, 10);
+
+            lt.Controls.Add(new Label { Text = "Status", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 11);
+            lt.Controls.Add(_rgbStatus, 1, 11);
+
+            Label ln = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "One lighting record per profile; presets and Dominant mode live in rz3_rgb.json."
+            };
+            lt.Controls.Add(ln, 1, 12);
 
             lp.Controls.Add(lt);
-            lp.Controls.Add(Banner("Global - the firmware keeps one lighting state for the whole device", false));
             return lp;
+        }
+
+        // Battery colours: a colour ramp driven by the mouse's own charge state. Writes the live
+        // layer only, and only for the zones ticked here, so the rest of the profile keeps its
+        // stored colour.
+        TabPage BuildBatteryColourPage()
+        {
+            TabPage bp = new TabPage("Battery colours");
+            TableLayoutPanel bt = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(12) };
+            bt.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+            bt.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            for (int i = 0; i < 9; i++) bt.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            bt.RowStyles[2].Height = 58;
+            bt.RowStyles[7].Height = 46;
+
+            _rgbBattOn = new CheckBox
+            {
+                Dock = DockStyle.Fill,
+                Checked = _rgbBattSaved,
+                Text = "Colour the LEDs below from the mouse battery"
+            };
+            _rgbBattOn.CheckedChanged += delegate
+            {
+                if (_rgbLoading) return;
+                SaveRgbConfig();
+                if (_rgbBattOn.Checked)
+                {
+                    _battApplied = "";
+                    BatteryColourTick();
+                }
+                else RestoreStoredLighting();
+            };
+            AddRow(bt, 0, "Battery colours", _rgbBattOn);
+
+            AdoptBattZoneCheckboxes();
+            FlowLayoutPanel zrow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 4, 0, 0) };
+            zrow.Controls.Add(_battZoneWheel);
+            zrow.Controls.Add(_battZoneLogo);
+            zrow.Controls.Add(_battZoneBase);
+            bt.Controls.Add(new Label { Text = "Which LEDs", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 1);
+            bt.Controls.Add(zrow, 1, 1);
+
+            FlowLayoutPanel brow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 2, 0, 0) };
+            _battBtnCharge = BattColourButton("Charging", "charge", brow);
+            _battBtnFull = BattColourButton("Full", "full", brow);
+            _battBtnHigh = BattColourButton("High", "high", brow);
+            _battBtnMid = BattColourButton("Medium", "mid", brow);
+            _battBtnLow = BattColourButton("Low", "low", brow);
+            bt.Controls.Add(new Label { Text = "State colours", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 2);
+            bt.Controls.Add(brow, 1, 2);
+
+            _battGrad = new CheckBox
+            {
+                Dock = DockStyle.Fill,
+                Checked = _battGradient,
+                Text = "Blend the colour smoothly between the steps (no jump at the thresholds)"
+            };
+            _battGrad.CheckedChanged += delegate
+            {
+                if (_rgbLoading) return;
+                _battGradient = _battGrad.Checked;
+                _battApplied = "";
+                SaveRgbConfig();
+                if (_rgbBattOn.Checked) BatteryColourTick();
+            };
+            bt.Controls.Add(new Label { Text = "Gradient", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 3);
+            bt.Controls.Add(_battGrad, 1, 3);
+
+            FlowLayoutPanel nrow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 3, 0, 0) };
+            nrow.Controls.Add(new Label { Text = "Brightness", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+            _battBright = new NumericUpDown { Minimum = 0, Maximum = 100, Value = _battBrightness, Width = 60 };
+            _battBright.ValueChanged += delegate
+            {
+                if (_rgbLoading) return;
+                _battBrightness = (int)_battBright.Value;
+                _battApplied = "";
+                SaveRgbConfig();
+            };
+            nrow.Controls.Add(_battBright);
+            nrow.Controls.Add(new Label { Text = "   Medium at %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+            _battMidPct = new NumericUpDown { Minimum = 10, Maximum = 95, Value = _battMidThreshold, Width = 55 };
+            _battMidPct.ValueChanged += delegate
+            {
+                if (_rgbLoading) return;
+                _battMidThreshold = (int)_battMidPct.Value;
+                _battApplied = "";
+                SaveRgbConfig();
+            };
+            nrow.Controls.Add(_battMidPct);
+            nrow.Controls.Add(new Label { Text = "   Low at %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+            _battLowPct = new NumericUpDown { Minimum = 1, Maximum = 80, Value = _battLowThreshold, Width = 55 };
+            _battLowPct.ValueChanged += delegate
+            {
+                if (_rgbLoading) return;
+                _battLowThreshold = (int)_battLowPct.Value;
+                _battApplied = "";
+                SaveRgbConfig();
+            };
+            nrow.Controls.Add(_battLowPct);
+            bt.Controls.Add(new Label { Text = "Brightness / steps", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 4);
+            bt.Controls.Add(nrow, 1, 4);
+
+            FlowLayoutPanel arow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            arow.Controls.Add(MkButton("Apply now", delegate { _battApplied = ""; BatteryColourTick(); }));
+            bt.Controls.Add(new Label { Text = "", Dock = DockStyle.Fill }, 0, 5);
+            bt.Controls.Add(arow, 1, 5);
+
+            _battStatus = new Label { Dock = DockStyle.Fill, ForeColor = SystemColors.GrayText, AutoEllipsis = true };
+            bt.Controls.Add(new Label { Text = "Status", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 6);
+            bt.Controls.Add(_battStatus, 1, 6);
+
+            Label note = new Label
+            {
+                Dock = DockStyle.Fill,
+                Text = "Only the ticked LEDs change. The profile keeps its own colour and gets it back when this is switched off.\n" +
+                       "Charging/full need the cable or dock; through the dongle the level decides."
+            };
+            bt.Controls.Add(note, 1, 7);
+            bt.SetColumnSpan(note, 1);
+
+            bp.Controls.Add(bt);
+            return bp;
         }
 
         static Label Banner(string prefix, bool perProfile)
@@ -1022,6 +1316,12 @@ namespace Rz3
                 catch { _pwProfileSupported = false; }
                 LoadPowerTab();
                 PushWantedDpi();
+                // The mouse comes back from sleep showing its stored profile lighting again, so the
+                // battery colour has to be put back right away - waiting for the 60 s re-assert
+                // would leave the LED on the wrong colour after every wake.
+                _battApplied = "";
+                _battAppliedAt = DateTime.MinValue;
+                try { if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick(); } catch { }
             }
             catch (Exception ex) { MarkLost("Error: " + ex.Message); }
         }
@@ -1229,6 +1529,7 @@ namespace Rz3
             LoadMappings();
             LoadProfileSettings();
             LoadHostPage();
+            RefreshLightingTab();
         }
 
         // Name shown for a profile: device name, else the locally remembered name.
@@ -1349,6 +1650,118 @@ namespace Rz3
             catch { }
             RefreshPollLabel();
             try { int dbg = _dev.GetDebounce(); if (dbg > 0) _debounce.Value = Math.Min(30, Math.Max(1, dbg)); } catch { }
+            RefreshClutchField();
+        }
+
+        // Index of the clutch row in the mapping table (7 on this device; looked up, not assumed).
+        static int ClutchIndex
+        {
+            get { return Array.IndexOf(MapTable.InputKeys, "clutch"); }
+        }
+
+        // Reads the clutch mapping record of the selected profile and layer. ReadMappings pages
+        // the table and a page occasionally comes back empty, so a "missing" record is only
+        // believed after a retry: a short page must not be mistaken for "no clutch assignment".
+        // Returns null when the device never answered, an empty array when the row really is
+        // absent from a complete table, otherwise the raw record ([outType, data...]).
+        byte[] ReadClutchRecord()
+        {
+            int ci = ClutchIndex;
+            if (_dev == null || ci < 0) return null;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                List<KeyValuePair<byte, byte[]>> recs = _dev.ReadMappings(_profile, _mode);
+                if (recs != null)
+                {
+                    foreach (KeyValuePair<byte, byte[]> kv in recs)
+                        if (kv.Key == MapTable.InputIds[ci]) return kv.Value;
+                    if (recs.Count >= MapTable.InputIds.Length - 1) return new byte[0];
+                }
+                Thread.Sleep(80);
+            }
+            return null;
+        }
+
+        // Keeps the Clutch DPI field honest: it shows the value stored in the clutch record of
+        // the selected profile and layer, and says so in words next to the number.
+        void RefreshClutchField()
+        {
+            if (_clutchState == null) return;
+            if (_dev == null || _clutchDpi == null) { _clutchState.Text = ""; return; }
+            string where = "profile " + _profile + ", " + (_mode == 1 ? "Hypershift" : "normal") + " layer";
+            byte[] rec = ReadClutchRecord();
+            if (rec == null) { _clutchState.Text = where + ": no answer from the mouse"; return; }
+            if (rec.Length == 0) { _clutchDpi.Enabled = false; _clutchState.Text = where + ": no clutch record"; return; }
+            if (rec[0] != OutTypes.Sensitivity)
+            {
+                _clutchDpi.Enabled = false;
+                _clutchState.Text = where + ": clutch is not a DPI action";
+                return;
+            }
+            _clutchDpi.Enabled = true;
+            if (rec.Length >= 6)
+            {
+                int v = (rec[2] << 8) | rec[3];
+                bool prev = _loading;
+                _loading = true;
+                try { if (v >= 100 && v <= 35000) _clutchDpi.Value = v; }
+                finally { _loading = prev; }
+                _clutchState.Text = where + ": " + v + " dpi stored";
+                return;
+            }
+            _clutchState.Text = where + ": no explicit DPI stored yet";
+        }
+
+        // Writes the Clutch DPI as the clutch button's own mapping record:
+        //   class 0x02 / cmd 0x0C, args = slot, 0x0F, layer, 0x06 (DPI), 5, 0x05, xHi, xLo, yHi, yLo
+        // The echo only proves the firmware heard the command, so the record is read back and the
+        // stored DPI compared before this reports success.
+        const int ClutchUnconfirmed = -1;
+        const int ClutchNotDpi = -2;
+
+        int ApplyClutchDpi()
+        {
+            int ci = ClutchIndex;
+            if (_dev == null || ci < 0) return ClutchUnconfirmed;
+            byte[] rec = ReadClutchRecord();
+            if (rec == null) return ClutchUnconfirmed;
+            if (rec.Length == 0 || rec[0] != OutTypes.Sensitivity) return ClutchNotDpi;
+
+            ushort v = (ushort)_clutchDpi.Value;
+            bool explicitStored = rec.Length >= 6;
+            int stored = explicitStored ? ((rec[2] << 8) | rec[3]) : -1;
+            // Nothing to do when the device already holds the number on screen. A clutch record
+            // without an explicit value ("06 05", the firmware's own default) is only pinned to a
+            // number when the user actually edits the field - Apply must not rewrite rows that
+            // were never touched.
+            if (explicitStored && stored == v) { _dirty[ci] = false; return v; }
+            if (!explicitStored && !_dirty[ci]) return 0;
+
+            MapEntry m = _map[ci];
+            m.OutType = OutTypes.Sensitivity;
+            m.Data = new byte[] { 0x05, (byte)(v >> 8), (byte)v, (byte)(v >> 8), (byte)v };
+            m.Mode = _mode;
+            byte[] args = m.Args(_profile);
+            bool done = false;
+            for (int t = 0; t < 3 && !done; t++)
+            {
+                byte[] r = Tx(0x02, 0x0C, args, (byte)args.Length);
+                if (r != null && r[0] == 0x02)
+                {
+                    done = true;
+                    for (int k = 0; k < args.Length && 8 + k < r.Length; k++)
+                        if (r[8 + k] != args[k]) { done = false; break; }
+                }
+                if (!done) Thread.Sleep(80);
+            }
+            if (!done) return ClutchUnconfirmed;
+
+            Thread.Sleep(60);
+            byte[] back = ReadClutchRecord();
+            if (back == null || back.Length < 6 || back[0] != OutTypes.Sensitivity) return ClutchUnconfirmed;
+            if (((back[2] << 8) | back[3]) != v) return ClutchUnconfirmed;
+            _dirty[ci] = false;
+            return v;
         }
 
         // Rates the firmware in *this* device exposes: the standard enum always, the high-speed
@@ -1897,6 +2310,7 @@ namespace Rz3
             int verified = -1;
             int pollBack = 0;
             int hz = 0;
+            int clutch = 0;
             try
             {
                 ushort v = (ushort)_dpi.Value;
@@ -1920,6 +2334,9 @@ namespace Rz3
                     if (!wrote) pollBack = _dev.GetPollRateEx(_profile, out hsBack);
                 }
                 _dev.SetDebounce((byte)_debounce.Value);
+                // The clutch number lives in the clutch button's mapping record, not in the DPI
+                // class, so it needs its own write (and its own read-back proof).
+                clutch = ApplyClutchDpi();
             }
             catch (Exception ex) { if (!quiet) MessageBox.Show("Error: " + ex.Message); return; }
 
@@ -1933,16 +2350,27 @@ namespace Rz3
             LoadProfileSettings();
             RefreshPollLabel();
 
+            string clutchNote = "";
+            if (clutch > 0) clutchNote = ", clutch " + clutch + " dpi";
+            else if (clutch == ClutchNotDpi)
+                clutchNote = "\n\nClutch DPI was not written: in profile " + _profile + " / " +
+                    (_mode == 1 ? "Hypershift" : "normal") +
+                    " layer the clutch button is not assigned to a DPI action. Set it to \"DPI action / DPI clutch\" on the Buttons tab first.";
+            else if (clutch == ClutchUnconfirmed)
+                clutchNote = "\n\nClutch DPI could not be confirmed (the mouse did not read back the new record). " +
+                    "Move the mouse to wake it and press Apply again.";
+
             if (verified < 0)
             {
                 string bad = "Profile " + _profile + ": the mouse did not take DPI " + _dpi.Value +
-                    " (read-back differs). The value is remembered locally and pushed again when the profile is activated.";
+                    " (read-back differs). The value is remembered locally and pushed again when the profile is activated." + clutchNote;
                 _lastApply = bad;
                 if (!quiet) MessageBox.Show(bad);
                 return;
             }
             string msg = "Profile " + _profile + " updated: DPI " + verified + ", polling " +
-                (pollBack > 0 ? pollBack + " Hz" : "unchanged") + ".";
+                (pollBack > 0 ? pollBack + " Hz" : "unchanged") + clutchNote +
+                (clutchNote.Length == 0 || clutchNote.StartsWith(",") ? "." : "");
             if (pollBack > 0 && hz > 0 && pollBack != hz) msg += " The mouse refused the polling rate and kept " + pollBack + " Hz.";
             if (pollBack > 0)
             {
@@ -2060,36 +2488,1003 @@ namespace Rz3
             catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
         }
 
+        // =====================================================================================
+        // Lighting: one record per profile, addressed by the slot byte (docs/RGB-MEKENIZMA.md)
+        // =====================================================================================
+
+        string RgbConfigPath
+        {
+            get { return Path.Combine(Application.StartupPath, "rz3_rgb.json"); }
+        }
+
+        byte SelectedZone()
+        {
+            if (_zone == null) return 0;
+            switch (_zone.SelectedIndex)
+            {
+                case 1: return 0x01;
+                case 2: return 0x04;
+                case 3: return 0x0A;
+                default: return 0x00;   // all zones
+            }
+        }
+
+        static string ZoneName(byte z)
+        {
+            switch (z)
+            {
+                case 0x01: return "scroll wheel";
+                case 0x04: return "logo";
+                case 0x0A: return "base light";
+            }
+            return "zone 0x" + z.ToString("x2");
+        }
+
+        void SetColour(byte r, byte g, byte b)
+        {
+            _effectColor = Color.FromArgb(r, g, b);
+            if (_colorBtn != null) _colorBtn.BackColor = _effectColor;
+        }
+
+        static int ClampByte(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+        // The effect record the current controls describe, exactly as it goes to the firmware.
+        // Null means "custom frame", which is painted with a 39-byte report instead.
+        byte[] BuildEffectPayload()
+        {
+            byte r = _effectColor.R, g = _effectColor.G, b = _effectColor.B;
+            byte rate = (byte)ClampByte((int)_effRate.Value);
+            switch (_effect.SelectedIndex)
+            {
+                case 0: return new byte[] { 0x00, 0x00, 0x00, 0x00 };
+                case 1: return new byte[] { 0x01, 0x00, 0x00, 0x01, r, g, b };
+                case 2: return new byte[] { 0x02, 0x01, rate, 0x01, r, g, b };
+                case 3: return new byte[] { 0x02, 0x00, rate, 0x00 };
+                case 4: return new byte[] { 0x03, 0x00, 0x00, 0x00 };
+                case 5: return new byte[] { 0x04, (byte)_dir.SelectedIndex, 0x28, 0x00 };
+                case 6: return new byte[] { 0x05, 0x00, rate, 0x01, r, g, b };
+                default: return null;   // custom frame
+            }
+        }
+
+        byte[] BuildSingleColourFrame()
+        {
+            byte[] rgb = new byte[39];
+            for (int i = 0; i < 13; i++)
+            {
+                rgb[i * 3] = _effectColor.R;
+                rgb[i * 3 + 1] = _effectColor.G;
+                rgb[i * 3 + 2] = _effectColor.B;
+            }
+            return rgb;
+        }
+
+        // A read record is [00, zone, effect, p1, p2, p3, r, g, b]; a write payload is
+        // [effect, p1, p2, p3(, r, g, b)], so the payload starts at index 2 of the record.
+        static bool SameEffect(byte[] live, byte[] payload)
+        {
+            if (live == null || payload == null || payload.Length < 4) return false;
+            if (live.Length < payload.Length + 2) return false;
+            for (int i = 0; i < payload.Length; i++) if (live[i + 2] != payload[i]) return false;
+            return true;
+        }
+
+        static bool SameRecord(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length < 9 || b.Length < 9) return false;
+            for (int i = 2; i < 9; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        // Shows a firmware record ([00, zone, effect, p1, p2, p3, r, g, b]) in the controls.
+        void ApplyRecordToUi(byte[] rec, int brightness)
+        {
+            if (rec == null || rec.Length < 9) return;
+            bool prev = _rgbLoading;
+            _rgbLoading = true;
+            try
+            {
+                byte fx = rec[2];
+                if (fx == 0x00) _effect.SelectedIndex = 0;
+                else if (fx == 0x01) { _effect.SelectedIndex = 1; SetColour(rec[6], rec[7], rec[8]); }
+                else if (fx == 0x02)
+                {
+                    if (rec[3] == 0x01) { _effect.SelectedIndex = 2; SetColour(rec[6], rec[7], rec[8]); _effRate.Value = ClampByte(rec[4]); }
+                    else { _effect.SelectedIndex = 3; _effRate.Value = ClampByte(rec[4]); }
+                }
+                else if (fx == 0x03) _effect.SelectedIndex = 4;
+                else if (fx == 0x04) { _effect.SelectedIndex = 5; _dir.SelectedIndex = Math.Min(2, (int)rec[3]); }
+                else if (fx == 0x05) { _effect.SelectedIndex = 6; SetColour(rec[6], rec[7], rec[8]); _effRate.Value = Math.Max(1, ClampByte(rec[4])); }
+                else if (fx == 0x08) _effect.SelectedIndex = 7;
+                else _effect.SelectedIndex = 0;
+                if (brightness >= 0 && brightness <= 100) _bright.Value = brightness;
+            }
+            finally { _rgbLoading = prev; }
+        }
+
+        // Keeps the Lighting tab in step with the selected profile: the record it shows is the
+        // one stored in that profile, whether or not it is the active one.
+        void RefreshLightingTab()
+        {
+            if (_rgbEditing == null) return;
+            int act = -1;
+            try { if (_dev != null) act = _dev.ActiveProfile(); } catch { }
+            string name = DisplayName(_profile);
+            _rgbEditing.Text = "profile " + _profile + " - " + name +
+                (act == _profile ? "   [active]" : act > 0 ? "   (not active)" : "");
+            if (_rgbBanner != null)
+                _rgbBanner.Text = "Stored inside profile " + _profile + "  -  the mouse keeps one lighting record per profile";
+            if (_dev == null) { _rgbStatus.Text = "No device."; return; }
+            byte zoneSel = SelectedZone();
+            byte zone = zoneSel == 0 ? (byte)0x01 : zoneSel;
+            byte[] rec = _dev.GetEffect(_profile, zone);
+            int br = _dev.GetBrightness(_profile, zone);
+            if (rec == null) { _rgbStatus.Text = "No answer from the mouse (asleep or busy)."; return; }
+            ApplyRecordToUi(rec, br);
+            string mixed = "";
+            if (zoneSel == 0)
+            {
+                int diff = 0;
+                foreach (byte z in LightZones)
+                {
+                    byte[] r2 = _dev.GetEffect(_profile, z);
+                    if (r2 != null && !SameRecord(rec, r2)) diff++;
+                    Thread.Sleep(25);
+                }
+                if (diff > 0) mixed = "   (zones differ - All zones writes one setting to all three)";
+            }
+            _rgbStatus.Text = "Read " + ZoneName(zone) + " from profile " + _profile + mixed;
+        }
+
+        // Stores the state as "what Rz3 wants" for this profile; Dominant mode replays it.
+        void RememberDesired(byte zoneSel, byte[] payload, int brightness)
+        {
+            Dictionary<byte, RgbState> map;
+            if (!_rgbDesired.TryGetValue(_profile, out map))
+            {
+                map = new Dictionary<byte, RgbState>();
+                _rgbDesired[_profile] = map;
+            }
+            foreach (byte z in LightZones)
+            {
+                if (zoneSel != 0 && z != zoneSel) continue;
+                RgbState s = new RgbState();
+                s.Payload = payload == null ? new byte[] { 0x08, 0x00, 0x00, 0x00 } : (byte[])payload.Clone();
+                s.Brightness = brightness;
+                map[z] = s;
+            }
+        }
+
         void ApplyLighting()
         {
             if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
+            byte zoneSel = SelectedZone();
+            byte[] payload = BuildEffectPayload();
+            int brightness = Math.Max(0, Math.Min(100, _bright.Value));
+            int ok = 0, bad = 0;
             try
             {
-                byte led = _zone.SelectedIndex == 1 ? (byte)1 : _zone.SelectedIndex == 2 ? (byte)4 : _zone.SelectedIndex == 3 ? (byte)0x0A : (byte)0;
-                _dev.SetBrightness(0, (byte)_bright.Value);
-                _dev.SetBrightness(led, (byte)_effBright.Value);
-                switch (_effect.SelectedIndex)
+                foreach (byte z in LightZones)
                 {
-                    case 0: _dev.EffectOff(led); break;
-                    case 1: _dev.EffectStatic(led, _effectColor.R, _effectColor.G, _effectColor.B); break;
-                    case 2: _dev.EffectBreathing(led, (byte)_effRate.Value); break;
-                    case 3: _dev.EffectSpectrum(led); break;
-                    case 4: _dev.EffectWave(led, (byte)_dir.SelectedIndex); break;
-                    case 5: _dev.EffectReactive(led, (byte)_effRate.Value); break;
-                    case 6:
-                        {
-                            byte[] rgb = new byte[39];
-                            for (int i = 0; i < 13; i++)
-                            {
-                                rgb[i * 3] = _effectColor.R; rgb[i * 3 + 1] = _effectColor.G; rgb[i * 3 + 2] = _effectColor.B;
-                            }
-                            _dev.CustomFrame(rgb);
-                            break;
-                        }
+                    if (zoneSel != 0 && z != zoneSel) continue;
+                    bool written = payload == null
+                        ? _dev.CustomFrame(slot, BuildSingleColourFrame())
+                        : _dev.SetEffect(slot, z, payload);
+                    bool dim = _dev.SetBrightness(slot, z, (byte)brightness);
+                    if (written && dim) ok++; else bad++;
+                    Thread.Sleep(45);
                 }
-                MessageBox.Show("Lighting applied.");
             }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
+            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); return; }
+
+            // The acknowledgement only proves the command arrived; read the record back.
+            int confirmed = 0;
+            string missing = "";
+            foreach (byte z in LightZones)
+            {
+                if (zoneSel != 0 && z != zoneSel) continue;
+                byte[] rec = _dev.GetEffect(slot, z);
+                bool good = rec != null && (payload == null ? rec[2] == 0x08 : SameEffect(rec, payload));
+                if (good) confirmed++; else missing += " " + ZoneName(z);
+                Thread.Sleep(30);
+            }
+            if (slot != RzDevice.LightSlotLive)
+            {
+                RememberDesired(zoneSel, payload, brightness);
+                SaveRgbConfig();
+            }
+            string where = slot == RzDevice.LightSlotLive
+                ? "the live LEDs (nothing stored)"
+                : "profile " + _profile;
+            _rgbStatus.Text = "Applied to " + where + ": " + confirmed + "/" + ok + " zone(s) read back" +
+                (bad > 0 ? ", " + bad + " not acknowledged" : "");
+            string msg = "Lighting applied to " + where + "." + Environment.NewLine + Environment.NewLine +
+                "Zones written: " + ok + ", read back: " + confirmed +
+                (bad > 0 ? ", not acknowledged: " + bad : "") +
+                (missing.Length > 0 ? Environment.NewLine + "Not confirmed:" + missing : "");
+            if (slot == RzDevice.LightSlotLive)
+                msg += Environment.NewLine + Environment.NewLine +
+                    "Live preview does not change the profile: switching profiles or restarting the mouse restores its stored colours.";
+            if (!_quietApply) MessageBox.Show(msg);
+        }
+
+        void ApplyPreset()
+        {
+            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            if (_rgbPreset == null || _rgbPreset.SelectedIndex < 0 || _rgbPreset.SelectedIndex >= _rgbPresets.Count) return;
+            RgbPreset p = _rgbPresets[_rgbPreset.SelectedIndex];
+            byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
+            byte zoneSel = SelectedZone();
+            int ok = 0, bad = 0;
+            foreach (byte z in LightZones)
+            {
+                if (zoneSel != 0 && z != zoneSel) continue;
+                if (_dev.SetEffect(slot, z, p.Payload)) ok++; else bad++;
+                if (p.Brightness >= 0) _dev.SetBrightness(slot, z, (byte)Math.Min(100, p.Brightness));
+                Thread.Sleep(45);
+            }
+            byte[] rec = new byte[9];
+            Array.Copy(p.Payload, 0, rec, 2, Math.Min(7, p.Payload.Length));
+            ApplyRecordToUi(rec, p.Brightness);
+            if (slot != RzDevice.LightSlotLive)
+            {
+                RememberDesired(zoneSel, p.Payload, p.Brightness);
+                SaveRgbConfig();
+            }
+            _rgbStatus.Text = p.Name + " applied to profile " + _profile + " (" + ok + " zone(s)" +
+                (bad > 0 ? ", " + bad + " failed" : "") + ")";
+        }
+
+        void SavePresetFromUi()
+        {
+            if (_rgbPresetName == null || _rgbPresetName.Text.Trim().Length == 0)
+            {
+                MessageBox.Show("Type a name next to the button first.");
+                return;
+            }
+            byte[] payload = BuildEffectPayload();
+            if (payload == null) payload = new byte[] { 0x08, 0x00, 0x00, 0x00 };
+            RgbPreset p = new RgbPreset();
+            p.Name = _rgbPresetName.Text.Trim();
+            p.Payload = payload;
+            p.Brightness = Math.Max(0, Math.Min(100, _bright.Value));
+            // overwrite a preset with the same name instead of piling duplicates up
+            for (int i = _rgbPresets.Count - 1; i >= 0; i--)
+                if (string.Equals(_rgbPresets[i].Name, p.Name, StringComparison.OrdinalIgnoreCase)) _rgbPresets.RemoveAt(i);
+            _rgbPresets.Add(p);
+            _rgbPresetName.Text = "";
+            SaveRgbConfig();
+            FillPresetCombo();
+            _rgbPreset.SelectedIndex = _rgbPreset.Items.Count - 1;
+            _rgbStatus.Text = "Saved preset \"" + p.Name + "\".";
+        }
+
+        void FillPresetCombo()
+        {
+            if (_rgbPreset == null) return;
+            string keep = _rgbPreset.SelectedItem as string;
+            _rgbPreset.Items.Clear();
+            foreach (RgbPreset p in _rgbPresets) _rgbPreset.Items.Add(p.Name);
+            int ix = keep == null ? -1 : _rgbPreset.Items.IndexOf(keep);
+            if (ix < 0) ix = _rgbPreset.Items.Count > 0 ? 0 : -1;
+            _rgbPreset.SelectedIndex = ix;
+        }
+
+        // =====================================================================================
+        // Battery colours: same idea as OpenRGB's Hardware Sync, but the sensor is the mouse's
+        // own battery. Writes the LIVE layer only (slot 0), so the profile's stored colour is
+        // never destroyed - switching the feature off puts that colour straight back.
+        // =====================================================================================
+
+        static byte[] StaticPayload(byte r, byte g, byte b)
+        {
+            return new byte[] { 0x01, 0x00, 0x00, 0x01, r, g, b };
+        }
+
+        Button BattColourButton(string text, string key, Control parent)
+        {
+            Button b = new Button { Text = text, Width = 100, Height = 22, Margin = new Padding(0, 2, 6, 0) };
+            byte[] payload;
+            Color c = SystemColors.Control;
+            if (_battColours.TryGetValue(key, out payload) && payload.Length >= 7)
+                c = Color.FromArgb(payload[4], payload[5], payload[6]);
+            b.BackColor = c;
+            b.ForeColor = c.GetBrightness() > 0.55f ? Color.Black : Color.White;
+            b.Click += delegate
+            {
+                using (ColorDialog d = new ColorDialog())
+                {
+                    d.Color = b.BackColor;
+                    if (d.ShowDialog() == DialogResult.OK)
+                    {
+                        SetBattColour(key, d.Color.R, d.Color.G, d.Color.B);
+                        _battApplied = "";
+                        SaveRgbConfig();
+                        if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick();
+                    }
+                }
+            };
+            if (parent != null) parent.Controls.Add(b);
+            return b;
+        }
+
+        void SetBattColour(string key, byte r, byte g, byte b)
+        {
+            _battColours[key] = StaticPayload(r, g, b);
+            Button btn = null;
+            switch (key)
+            {
+                case "charge": btn = _battBtnCharge; break;
+                case "full": btn = _battBtnFull; break;
+                case "high": btn = _battBtnHigh; break;
+                case "mid": btn = _battBtnMid; break;
+                case "low": btn = _battBtnLow; break;
+            }
+            if (btn != null)
+            {
+                btn.BackColor = Color.FromArgb(r, g, b);
+                btn.ForeColor = btn.BackColor.GetBrightness() > 0.55f ? Color.Black : Color.White;
+            }
+        }
+
+        void InitBattColourDefaults()
+        {
+            if (!_battColours.ContainsKey("charge")) _battColours["charge"] = StaticPayload(0x00, 0xFF, 0xFF);
+            if (!_battColours.ContainsKey("full")) _battColours["full"] = StaticPayload(0x44, 0xD6, 0x2C);
+            if (!_battColours.ContainsKey("high")) _battColours["high"] = StaticPayload(0x44, 0xD6, 0x2C);
+            if (!_battColours.ContainsKey("mid")) _battColours["mid"] = StaticPayload(0xFF, 0xB0, 0x00);
+            if (!_battColours.ContainsKey("low")) _battColours["low"] = StaticPayload(0xFF, 0x00, 0x00);
+        }
+
+        // The three zone checkboxes are created here so the page can simply drop them into a row;
+        // their state comes from the config that was loaded before the page existed.
+        void AdoptBattZoneCheckboxes()
+        {
+            _battZoneWheel = new CheckBox { Text = "Scroll wheel", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (_battZoneMask & 1) != 0 };
+            _battZoneLogo = new CheckBox { Text = "Logo", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (_battZoneMask & 2) != 0 };
+            _battZoneBase = new CheckBox { Text = "Base light", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (_battZoneMask & 4) != 0 };
+            _battZoneWheel.CheckedChanged += delegate { BattZoneChanged(); };
+            _battZoneLogo.CheckedChanged += delegate { BattZoneChanged(); };
+            _battZoneBase.CheckedChanged += delegate { BattZoneChanged(); };
+        }
+
+        void BattZoneChanged()
+        {
+            if (_rgbLoading) return;
+            _battZoneMask = 0;
+            if (_battZoneWheel.Checked) _battZoneMask |= 1;
+            if (_battZoneLogo.Checked) _battZoneMask |= 2;
+            if (_battZoneBase.Checked) _battZoneMask |= 4;
+            _battApplied = "";
+            SaveRgbConfig();
+            if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick();
+        }
+
+        static int BattZoneBit(byte zone)
+        {
+            return zone == 0x01 ? 1 : zone == 0x04 ? 2 : zone == 0x0A ? 4 : 0;
+        }
+
+        bool BattZoneOwned(byte zone)
+        {
+            int bit = BattZoneBit(zone);
+            return bit != 0 && (_battZoneMask & bit) != 0;
+        }
+
+        // Linear blend between two static-colour payloads; t is 0..1.
+        static byte[] BlendPayload(byte[] a, byte[] b, double t)
+        {
+            if (a == null || a.Length < 7) return b;
+            if (b == null || b.Length < 7) return a;
+            if (t <= 0) return StaticPayload(a[4], a[5], a[6]);
+            if (t >= 1) return StaticPayload(b[4], b[5], b[6]);
+            byte r = (byte)Math.Round(a[4] + (b[4] - a[4]) * t);
+            byte g = (byte)Math.Round(a[5] + (b[5] - a[5]) * t);
+            byte bl = (byte)Math.Round(a[6] + (b[6] - a[6]) * t);
+            return StaticPayload(r, g, bl);
+        }
+
+        // Which state the mouse is in right now, and the colour that belongs to it. Charging and
+        // full are only reportable over the cable/dock; through the dongle the level decides.
+        // With the gradient on, the colour slides between Low -> Medium -> High instead of
+        // jumping at the two thresholds.
+        bool BatteryTarget(out string name, out byte[] payload)
+        {
+            name = "";
+            payload = null;
+            int pct = _lastBatt;
+            int st = _lastCharge;
+            byte[] low, mid, high;
+            _battColours.TryGetValue("low", out low);
+            _battColours.TryGetValue("mid", out mid);
+            _battColours.TryGetValue("high", out high);
+            if (st == Rz2.RzDevice.ChargeCharging) { name = "charge"; return _battColours.TryGetValue("charge", out payload); }
+            if (st == Rz2.RzDevice.ChargeFull) { name = "full"; return _battColours.TryGetValue("full", out payload); }
+            if (pct < 0) return false;
+            int lo = Math.Max(1, Math.Min(_battLowThreshold, _battMidThreshold - 1));
+            int mi = Math.Max(lo + 1, _battMidThreshold);
+            if (!_battGradient)
+            {
+                if (pct <= lo) { name = "low"; payload = low; }
+                else if (pct <= mi) { name = "mid"; payload = mid; }
+                else { name = "high"; payload = high; }
+                return payload != null;
+            }
+            if (pct <= lo) { name = "low"; payload = low; }
+            else if (pct <= mi) { name = "mid"; payload = BlendPayload(low, mid, (pct - lo) / (double)(mi - lo)); }
+            else { name = "high"; payload = BlendPayload(mid, high, (pct - mi) / (double)Math.Max(1, 100 - mi)); }
+            return payload != null;
+        }
+
+        bool ApplyBatteryColour(byte[] payload)
+        {
+            bool ok = true;
+            foreach (byte z in LightZones)
+            {
+                if (!BattZoneOwned(z)) continue;
+                if (!_dev.SetEffect(RzDevice.LightSlotLive, z, payload)) ok = false;
+                if (!_dev.SetBrightness(RzDevice.LightSlotLive, z, (byte)_battBrightness)) ok = false;
+                Thread.Sleep(30);
+            }
+            return ok;
+        }
+
+        // Called from the power timer. Uses the values RefreshBattery already read, so a tick
+        // costs nothing while the state is unchanged; a 60 s refresh re-asserts the colour after
+        // another program has had a go at the LEDs. The key includes the blended colour, so a
+        // gradient step is a real change even when the state name stays the same.
+        // True when every battery-owned zone already shows `payload` on the live layer. A read
+        // that cannot be answered (asleep / busy) counts as "leave it alone": writing then would
+        // only time out.
+        bool BatteryColourLive(byte[] payload)
+        {
+            foreach (byte z in LightZones)
+            {
+                if (!BattZoneOwned(z)) continue;
+                byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, z);
+                if (live == null) return true;
+                if (!SameEffect(live, payload)) return false;
+                Thread.Sleep(15);
+            }
+            return true;
+        }
+
+        void BatteryColourTick()
+        {
+            if (_rgbBattOn == null || !_rgbBattOn.Checked || _dev == null) return;
+            if (_lost) return;
+            if (_battZoneMask == 0)
+            {
+                if (_battStatus != null) _battStatus.Text = "No LEDs selected - tick at least one zone above.";
+                return;
+            }
+            string name;
+            byte[] payload;
+            if (!BatteryTarget(out name, out payload)) return;
+            string key = name + "|" + payload[4].ToString("x2") + payload[5].ToString("x2") + payload[6].ToString("x2");
+            bool stale = (DateTime.Now - _battAppliedAt).TotalSeconds > 60;
+            bool same = key == _battApplied;
+            bool drift = false;
+            // A sleeping mouse comes back with the profile's own colour on the live layer (the
+            // firmware restores it on wake), which silently wipes the battery colour. Checking the
+            // LEDs instead of trusting the last write is what makes the colour come back within
+            // one tick instead of after the 60 s re-assert.
+            if (same && !stale)
+            {
+                if (BatteryColourLive(payload)) return;
+                drift = true;
+            }
+            if (ApplyBatteryColour(payload))
+            {
+                _battApplied = key;
+                _battAppliedAt = DateTime.Now;
+                if (_battStatus != null)
+                    _battStatus.Text = "Battery colour " + ColorTranslator.FromHtml("#" +
+                        payload[4].ToString("x2") + payload[5].ToString("x2") + payload[6].ToString("x2")).Name.ToString() +
+                        " (" + name + ", " + (_lastBatt >= 0 ? _lastBatt + "%, " : "") + Rz2.RzDevice.ChargeName(_lastCharge) + ")";
+                if (drift) HostLog("battery colour re-applied (" + name + ", " + _lastBatt + "%)");
+            }
+        }
+
+        // Puts the active profile's own stored colour back on the live LEDs of the battery-owned
+        // zones (the other zones were never touched).
+        void RestoreStoredLighting()
+        {
+            if (_dev == null) return;
+            int act = -1;
+            try { act = _dev.ActiveProfile(); } catch { }
+            if (act <= 0) return;
+            int restored = 0;
+            for (int i = 0; i < LightZones.Length; i++)
+            {
+                if (!BattZoneOwned(LightZones[i])) continue;
+                byte[] rec = _dev.GetEffect((byte)act, LightZones[i]);
+                if (rec != null && rec.Length >= 9)
+                {
+                    byte fx = rec[2];
+                    int len = (fx == 0x01 || fx == 0x05 || (fx == 0x02 && rec[3] == 0x01)) ? 7 : 4;
+                    byte[] payload = new byte[len];
+                    Array.Copy(rec, 2, payload, 0, len);
+                    _dev.SetEffect((byte)act, LightZones[i], payload);
+                    restored++;
+                }
+                int br = _dev.GetBrightness((byte)act, LightZones[i]);
+                if (br >= 0) _dev.SetBrightness((byte)act, LightZones[i], (byte)br);
+                Thread.Sleep(35);
+            }
+            _battApplied = "";
+            if (_battStatus != null)
+                _battStatus.Text = "Battery colours off - " + restored + " zone(s) restored from profile " + act + ".";
+        }
+
+        // Dominant mode: the active profile's stored lighting is what Rz3 wants, so when another
+        // program changes the live LEDs (OpenRGB writes them live-only) this puts Rz3's colours
+        // back. Reads are cheap and a still mouse answers in ~40 ms per zone.
+        void RgbOverrideTick()
+        {
+            if (_rgbOverride == null || !_rgbOverride.Checked || _dev == null) return;
+            // Battery colours own the zones they are bound to; Dominant keeps looking after the
+            // rest instead of standing down completely (that is what lets a user put the battery
+            // colour on the logo and keep Dominant on the underglow).
+            bool batt = _rgbBattOn != null && _rgbBattOn.Checked;
+            int act = -1;
+            try { act = _dev.ActiveProfile(); } catch { }
+            if (act <= 0) return;
+            Dictionary<byte, RgbState> want;
+            if (!_rgbDesired.TryGetValue((byte)act, out want) || want.Count == 0) return;
+            bool drift = false;
+            foreach (KeyValuePair<byte, RgbState> kv in want)
+            {
+                if (batt && BattZoneOwned(kv.Key)) continue;
+                byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, kv.Key);
+                if (live == null) return;                     // asleep or busy: try next tick
+                if (!SameEffect(live, kv.Value.Payload)) { drift = true; break; }
+                Thread.Sleep(20);
+            }
+            if (!drift) return;
+            int fixedZones = 0;
+            foreach (KeyValuePair<byte, RgbState> kv in want)
+            {
+                if (batt && BattZoneOwned(kv.Key)) continue;
+                if (_dev.SetEffect((byte)act, kv.Key, kv.Value.Payload)) fixedZones++;
+                if (kv.Value.Brightness >= 0) _dev.SetBrightness((byte)act, kv.Key, (byte)Math.Min(100, kv.Value.Brightness));
+                Thread.Sleep(35);
+            }
+            if (fixedZones > 0)
+            {
+                _rgbStatus.Text = "Dominant: re-applied profile " + act + " lighting at " + DateTime.Now.ToString("HH:mm:ss");
+                HostLog("rgb dominant: profile " + act + " re-applied (" + fixedZones + " zone(s))");
+            }
+        }
+
+        void LoadRgbConfig()
+        {
+            _rgbDesired.Clear();
+            _rgbPresets.Clear();
+            _battColours.Clear();
+            _rgbOverrideSaved = false;
+            _rgbBattSaved = false;
+            try
+            {
+                if (File.Exists(RgbConfigPath))
+                {
+                    foreach (string raw in File.ReadAllLines(RgbConfigPath))
+                    {
+                        string line = raw.Trim();
+                        if (line.Length == 0 || line[0] == '#') continue;
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string key = line.Substring(0, eq);
+                        string val = line.Substring(eq + 1);
+                        if (key == "OVERRIDE") _rgbOverrideSaved = val == "1";
+                        else if (key == "DESIRED") ParseDesired(val);
+                        else if (key == "PRESET") ParsePreset(val);
+                        else if (key == "BATTERY") _rgbBattSaved = val == "1";
+                        else if (key == "BATTBRIGHT") int.TryParse(val, out _battBrightness);
+                        else if (key == "BATTTHRESH") ParseBattThresholds(val);
+                        else if (key == "BATTZONES") { int m; if (int.TryParse(val, out m)) _battZoneMask = m & 7; }
+                        else if (key == "BATTGRAD") _battGradient = val == "1";
+                        else if (key == "BATT") ParseBattColour(val);
+                    }
+                }
+            }
+            catch { }
+            if (_rgbPresets.Count == 0) AddBuiltInPresets();
+            InitBattColourDefaults();
+            if (_battBrightness < 0 || _battBrightness > 100) _battBrightness = 85;
+        }
+
+        void ParseBattThresholds(string val)
+        {
+            string[] p = val.Split('|');
+            int mid, low;
+            if (p.Length > 0 && int.TryParse(p[0], out mid)) _battMidThreshold = Math.Max(10, Math.Min(95, mid));
+            if (p.Length > 1 && int.TryParse(p[1], out low)) _battLowThreshold = Math.Max(1, Math.Min(80, low));
+            if (_battLowThreshold >= _battMidThreshold) _battLowThreshold = Math.Max(1, _battMidThreshold - 10);
+        }
+
+        void ParseBattColour(string val)
+        {
+            string[] p = val.Split('|');
+            if (p.Length < 2) return;
+            byte[] payload = ParseHexBytes(p[1]);
+            if (payload.Length < 7) return;
+            _battColours[p[0]] = payload;
+        }
+
+        void ParseDesired(string val)
+        {
+            string[] p = val.Split('|');
+            if (p.Length < 4) return;
+            byte profile, zone;
+            int br = -1;
+            if (!byte.TryParse(p[0], out profile)) return;
+            if (!byte.TryParse(p[1], System.Globalization.NumberStyles.HexNumber, null, out zone)) return;
+            int.TryParse(p[3], out br);
+            byte[] payload = ParseHexBytes(p[2]);
+            if (payload.Length < 4) return;
+            Dictionary<byte, RgbState> map;
+            if (!_rgbDesired.TryGetValue(profile, out map))
+            {
+                map = new Dictionary<byte, RgbState>();
+                _rgbDesired[profile] = map;
+            }
+            RgbState s = new RgbState();
+            s.Payload = payload;
+            s.Brightness = br;
+            map[zone] = s;
+        }
+
+        void ParsePreset(string val)
+        {
+            string[] p = val.Split('|');
+            if (p.Length < 3) return;
+            byte[] payload = ParseHexBytes(p[1]);
+            if (payload.Length < 4) return;
+            RgbPreset pr = new RgbPreset();
+            pr.Name = p[0];
+            pr.Payload = payload;
+            int br;
+            pr.Brightness = int.TryParse(p[2], out br) ? br : 80;
+            _rgbPresets.Add(pr);
+        }
+
+        static byte[] ParseHexBytes(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return new byte[0];
+            string[] parts = s.Split('-');
+            byte[] b = new byte[parts.Length];
+            for (int i = 0; i < parts.Length; i++)
+            {
+                byte v;
+                if (!byte.TryParse(parts[i], System.Globalization.NumberStyles.HexNumber, null, out v)) return new byte[0];
+                b[i] = v;
+            }
+            return b;
+        }
+
+        static string HexBytes(byte[] b)
+        {
+            StringBuilder s = new StringBuilder();
+            for (int i = 0; i < b.Length; i++)
+            {
+                if (i > 0) s.Append('-');
+                s.Append(b[i].ToString("x2"));
+            }
+            return s.ToString();
+        }
+
+        void SaveRgbConfig()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("# Rz3 lighting control. DESIRED/PRESET lines are profile|zone|payload|brightness.");
+                sb.AppendLine("OVERRIDE=" + (_rgbOverride != null && _rgbOverride.Checked ? "1" : "0"));
+                foreach (KeyValuePair<byte, Dictionary<byte, RgbState>> prof in _rgbDesired)
+                    foreach (KeyValuePair<byte, RgbState> z in prof.Value)
+                        sb.AppendLine("DESIRED=" + prof.Key + "|" + z.Key.ToString("x2") + "|" +
+                            HexBytes(z.Value.Payload) + "|" + z.Value.Brightness);
+                foreach (RgbPreset p in _rgbPresets)
+                    sb.AppendLine("PRESET=" + p.Name + "|" + HexBytes(p.Payload) + "|" + p.Brightness);
+                sb.AppendLine("BATTERY=" + (_rgbBattOn != null && _rgbBattOn.Checked ? "1" : "0"));
+                sb.AppendLine("BATTBRIGHT=" + _battBrightness);
+                sb.AppendLine("BATTTHRESH=" + _battMidThreshold + "|" + _battLowThreshold);
+                sb.AppendLine("BATTZONES=" + _battZoneMask);
+                sb.AppendLine("BATTGRAD=" + (_battGradient ? "1" : "0"));
+                foreach (KeyValuePair<string, byte[]> kv in _battColours)
+                    sb.AppendLine("BATT=" + kv.Key + "|" + HexBytes(kv.Value));
+                File.WriteAllText(RgbConfigPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        void AddPreset(string name, byte[] payload, int brightness)
+        {
+            RgbPreset p = new RgbPreset();
+            p.Name = name;
+            p.Payload = payload;
+            p.Brightness = brightness;
+            _rgbPresets.Add(p);
+        }
+
+        void AddBuiltInPresets()
+        {
+            AddPreset("Razer green", new byte[] { 0x01, 0x00, 0x00, 0x01, 0x44, 0xD6, 0x2C }, 80);
+            AddPreset("Cyan", new byte[] { 0x01, 0x00, 0x00, 0x01, 0x00, 0xFF, 0xFF }, 80);
+            AddPreset("Magenta", new byte[] { 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0xAA }, 80);
+            AddPreset("Sunset", new byte[] { 0x01, 0x00, 0x00, 0x01, 0xFF, 0x6B, 0x00 }, 80);
+            AddPreset("Ice blue", new byte[] { 0x01, 0x00, 0x00, 0x01, 0x66, 0xCC, 0xFF }, 70);
+            AddPreset("Blood red", new byte[] { 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00 }, 70);
+            AddPreset("Spectrum", new byte[] { 0x03, 0x00, 0x00, 0x00 }, 80);
+            AddPreset("Rainbow wave", new byte[] { 0x04, 0x00, 0x28, 0x00 }, 80);
+            AddPreset("Breathing green", new byte[] { 0x02, 0x01, 0x28, 0x01, 0x44, 0xD6, 0x2C }, 60);
+            AddPreset("Reactive red", new byte[] { 0x05, 0x00, 0x01, 0x01, 0xFF, 0x00, 0x00 }, 80);
+            AddPreset("Reactive cyan", new byte[] { 0x05, 0x00, 0x01, 0x01, 0x00, 0xFF, 0xFF }, 80);
+            AddPreset("Off", new byte[] { 0x00, 0x00, 0x00, 0x00 }, 60);
+        }
+
+        // Headless proof for the lighting path: read the selected profile, apply a preset, prove
+        // it is stored even when the profile is not active, simulate an external RGB program and
+        // prove Dominant mode puts Rz3's colours back. Restores the original records at the end.
+        public string RgbTest()
+        {
+            StringBuilder sb = new StringBuilder();
+            if (_dev == null) return "no device\r\n";
+            int act = -1;
+            try { act = _dev.ActiveProfile(); } catch { }
+            sb.AppendLine("activeProfile=" + act + " selected=" + _profile);
+            byte[][] before = new byte[3][];
+            int[] beforeBr = new int[3];
+            for (int i = 0; i < LightZones.Length; i++)
+            {
+                before[i] = _dev.GetEffect(_profile, LightZones[i]);
+                beforeBr[i] = _dev.GetBrightness(_profile, LightZones[i]);
+                sb.AppendLine("before " + ZoneName(LightZones[i]) + "=" + (before[i] == null ? "null" : HexBytes(before[i])) + " br=" + beforeBr[i]);
+            }
+
+            // 1) apply a static colour through the same code the Apply button runs
+            _loading = true;
+            _effect.SelectedIndex = 1;
+            SetColour(0x00, 0x80, 0xFF);
+            _bright.Value = 77;
+            _loading = false;
+            _quietApply = true;
+            try { ApplyLighting(); } finally { _quietApply = false; }
+            sb.AppendLine("apply message=" + (_rgbStatus.Text ?? ""));
+            byte[] stored = _dev.GetEffect(_profile, LightZones[2]);
+            sb.AppendLine("stored base=" + (stored == null ? "null" : HexBytes(stored)));
+            sb.AppendLine("storedOk=" + (stored != null && stored[2] == 0x01 && stored[6] == 0x00 && stored[7] == 0x80 && stored[8] == 0xFF));
+            sb.AppendLine("brightnessOk=" + (_dev.GetBrightness(_profile, LightZones[2]) == 77));
+            sb.AppendLine("desiredSaved=" + _rgbDesired.ContainsKey(_profile));
+
+            // 2) simulate another RGB program: live-only write, nothing stored
+            _dev.SetEffect(RzDevice.LightSlotLive, LightZones[2], new byte[] { 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00 });
+            Thread.Sleep(120);
+            byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, LightZones[2]);
+            sb.AppendLine("drifted live=" + (live == null ? "null" : HexBytes(live)));
+
+            // 3) Dominant tick must put the stored colour back on the live layer
+            bool prev = _rgbOverride.Checked;
+            _rgbOverride.Checked = true;
+            RgbOverrideTick();
+            Thread.Sleep(150);
+            byte[] live2 = _dev.GetEffect(RzDevice.LightSlotLive, LightZones[2]);
+            sb.AppendLine("afterDominant live=" + (live2 == null ? "null" : HexBytes(live2)));
+            sb.AppendLine("restored=" + (live2 != null && live2[2] == 0x01 && live2[6] == 0x00 && live2[7] == 0x80 && live2[8] == 0xFF));
+            _rgbOverride.Checked = prev;
+
+            // 4) put the original records back and forget the test state
+            for (int i = 0; i < LightZones.Length; i++)
+            {
+                if (before[i] != null && before[i].Length >= 9)
+                {
+                    byte fx = before[i][2];
+                    int len = (fx == 0x01 || fx == 0x05 || (fx == 0x02 && before[i][3] == 0x01)) ? 7 : 4;
+                    byte[] payload = new byte[len];
+                    Array.Copy(before[i], 2, payload, 0, len);
+                    _dev.SetEffect(_profile, LightZones[i], payload);
+                }
+                if (beforeBr[i] >= 0) _dev.SetBrightness(_profile, LightZones[i], (byte)beforeBr[i]);
+                Thread.Sleep(60);
+            }
+            _rgbDesired.Remove(_profile);
+            SaveRgbConfig();
+            byte[] after = _dev.GetEffect(_profile, LightZones[2]);
+            sb.AppendLine("restoredRecord=" + (after == null ? "null" : HexBytes(after)));
+            return sb.ToString();
+        }
+
+        // Headless proof for the battery colours: simulate every charge state, check the live
+        // LEDs follow the ramp, check the profile's stored record is untouched, then switch the
+        // feature off and check the stored colour comes back.
+        public string BatteryColourTest()
+        {
+            StringBuilder sb = new StringBuilder();
+            if (_dev == null) return "no device\r\n";
+            // Freeze the timers: the battery poll would overwrite the simulated values under us.
+            try { if (_battTimer != null) _battTimer.Stop(); } catch { }
+            try { if (_pwTimer != null) _pwTimer.Stop(); } catch { }
+            try { if (_rgbTimer != null) _rgbTimer.Stop(); } catch { }
+            int act = -1;
+            try { act = _dev.ActiveProfile(); } catch { }
+            sb.AppendLine("activeProfile=" + act + " battery=" + _lastBatt + "% state=" + Rz2.RzDevice.ChargeName(_lastCharge) +
+                " link=" + Rz2.RzDevice.LinkName(_lastLink));
+            sb.AppendLine("config batteryOn=" + _rgbBattSaved + " brightness=" + _battBrightness +
+                " thresholds=" + _battMidThreshold + "/" + _battLowThreshold + " zones=" + _battZoneMask + " gradient=" + _battGradient);
+
+            byte[][] storedBefore = new byte[3][];
+            for (int i = 0; i < LightZones.Length; i++)
+            {
+                storedBefore[i] = _dev.GetEffect((byte)act, LightZones[i]);
+                sb.AppendLine("storedBefore " + ZoneName(LightZones[i]) + "=" +
+                    (storedBefore[i] == null ? "null" : HexBytes(storedBefore[i])));
+            }
+
+            // Distinct colours: low red, medium amber, high green, charging magenta, full blue.
+            SetBattColour("charge", 0xFF, 0x00, 0xFF);
+            SetBattColour("full", 0x00, 0x00, 0xFF);
+            SetBattColour("high", 0x44, 0xD6, 0x2C);
+            SetBattColour("mid", 0xFF, 0xB0, 0x00);
+            SetBattColour("low", 0xFF, 0x00, 0x00);
+            _battMidThreshold = 60;
+            _battLowThreshold = 20;
+            _battGradient = true;
+
+            _rgbLoading = true;
+            _rgbBattOn.Checked = true;
+            _rgbLoading = false;
+
+            // ---- A) zone scope: only the logo follows the battery ----
+            SetBattZonesForTest(false, true, false);
+            _lastBatt = 80;
+            _lastCharge = Rz2.RzDevice.ChargeOnBattery;
+            BatteryColourTick();
+            Thread.Sleep(120);
+            byte[] logoLive = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
+            byte[] wheelLive = _dev.GetEffect(RzDevice.LightSlotLive, 0x01);
+            byte[] baseLive = _dev.GetEffect(RzDevice.LightSlotLive, 0x0A);
+            string scopeName;
+            byte[] scopeWant;
+            BatteryTarget(out scopeName, out scopeWant);          // the 80 % blend
+            bool scopeOk = SameEffect(logoLive, scopeWant) &&
+                           SameRecord(wheelLive, storedBefore[0]) && SameRecord(baseLive, storedBefore[2]);
+            sb.AppendLine("scope logoOnly ok=" + scopeOk + " logo=" + HexBytes(logoLive) +
+                " wheel=" + HexBytes(wheelLive) + " base=" + HexBytes(baseLive));
+
+            // ---- A2) sleep/wake: the firmware puts the stored record back on the live layer.
+            // Before the fix this left the LED on the profile colour for up to 60 s; the tick now
+            // reads the LEDs and repairs them immediately.
+            byte[] storedLogoPayload = new byte[4];
+            if (storedBefore[1] != null)
+            {
+                int slen = (storedBefore[1][2] == 0x01 || storedBefore[1][2] == 0x05 ||
+                            (storedBefore[1][2] == 0x02 && storedBefore[1][3] == 0x01)) ? 7 : 4;
+                byte[] pl = new byte[slen];
+                Array.Copy(storedBefore[1], 2, pl, 0, slen);
+                storedLogoPayload = pl;
+            }
+            _dev.SetEffect(RzDevice.LightSlotLive, 0x04, storedLogoPayload);   // "wake restore"
+            Thread.Sleep(120);
+            byte[] wiped = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
+            BatteryColourTick();
+            Thread.Sleep(120);
+            byte[] healed = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
+            bool repairedOk = wiped != null && scopeWant != null && !SameEffect(wiped, scopeWant) && SameEffect(healed, scopeWant);
+            sb.AppendLine("wakeRestore wiped=" + HexBytes(wiped) + " repaired=" + HexBytes(healed) + " ok=" + repairedOk);
+
+            // ---- A3) full reconnect path (what a sleep -> wake does): MarkLost + TryReattach
+            // must bring the battery colour back without waiting for a timer.
+            MarkLost("test: simulated sleep");
+            bool re = false;
+            for (int t = 0; t < 10 && !re; t++) { re = TryReattach(); if (!re) Thread.Sleep(300); }
+            Thread.Sleep(200);
+            byte[] afterReconnect = _dev != null ? _dev.GetEffect(RzDevice.LightSlotLive, 0x04) : null;
+            // Connect() refreshes the battery, so the expected colour is the one for the real
+            // percentage, not the simulated 80 % used above.
+            string nowName;
+            byte[] nowWant;
+            bool haveNow = BatteryTarget(out nowName, out nowWant);
+            bool reconnectOk = re && afterReconnect != null && haveNow && SameEffect(afterReconnect, nowWant);
+            sb.AppendLine("reconnect reapplied=" + reconnectOk + " logo=" + HexBytes(afterReconnect) +
+                " expected=" + (haveNow ? HexBytes(nowWant) : "n/a") + " (" + _lastBatt + "%, " + nowName + ")");
+
+            // ---- B) gradient: blend between the steps, no jump at the thresholds ----
+            SetBattZonesForTest(true, true, true);
+            string blend40 = GradientStep(40, sb);
+            string exact60 = GradientStep(60, sb);
+            string blend80 = GradientStep(80, sb);
+            string exact100 = GradientStep(100, sb);
+            bool g40 = Between(blend40, "ff-00-00", "ff-b0-00");   // red -> amber
+            bool g60 = exact60 == "ff-b0-00";
+            bool g80 = Between(blend80, "ff-b0-00", "44-d6-2c");   // amber -> green
+            bool g100 = exact100 == "44-d6-2c";
+            sb.AppendLine("gradient 40%=" + blend40 + " between=" + g40);
+            sb.AppendLine("gradient 60%=" + exact60 + " exactMid=" + g60);
+            sb.AppendLine("gradient 80%=" + blend80 + " between=" + g80);
+            sb.AppendLine("gradient 100%=" + exact100 + " exactHigh=" + g100);
+
+            // ---- C) gradient off: discrete steps again ----
+            _rgbLoading = true;
+            _battGrad.Checked = false;
+            _rgbLoading = false;
+            _battGradient = false;
+            string discrete40 = GradientStep(40, sb);
+            string discrete20 = GradientStep(20, sb);
+            bool dOk = discrete40 == "ff-b0-00" && discrete20 == "ff-00-00";
+            sb.AppendLine("discrete 40%=" + discrete40 + " 20%=" + discrete20 + " ok=" + dOk);
+
+            bool storedKept = true;
+            for (int i = 0; i < LightZones.Length; i++)
+            {
+                byte[] now = _dev.GetEffect((byte)act, LightZones[i]);
+                if (storedBefore[i] == null || now == null || !SameRecord(storedBefore[i], now)) storedKept = false;
+                Thread.Sleep(20);
+            }
+            sb.AppendLine("storedRecordUntouched=" + storedKept);
+
+            // ---- D) switch off: the stored colour must come back on the live layer ----
+            _rgbLoading = true;
+            _rgbBattOn.Checked = false;
+            _rgbLoading = false;
+            _battGradient = true;
+            RestoreStoredLighting();
+            Thread.Sleep(150);
+            bool back = true;
+            string liveNow = "";
+            for (int i = 0; i < LightZones.Length; i++)
+            {
+                byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, LightZones[i]);
+                liveNow += " " + ZoneName(LightZones[i]) + "=" + (live == null ? "null" : HexBytes(live));
+                if (storedBefore[i] == null || live == null || !SameRecord(storedBefore[i], live)) back = false;
+                Thread.Sleep(20);
+            }
+            sb.AppendLine("restoredAfterOff=" + back + ":" + liveNow);
+            sb.AppendLine("savedConfig=" + File.Exists(RgbConfigPath));
+            return sb.ToString();
+        }
+
+        // Sets the three zone checkboxes without letting their handlers fight the test.
+        void SetBattZonesForTest(bool wheel, bool logo, bool baselight)
+        {
+            _rgbLoading = true;
+            _battZoneWheel.Checked = wheel;
+            _battZoneLogo.Checked = logo;
+            _battZoneBase.Checked = baselight;
+            _rgbLoading = false;
+            _battZoneMask = (wheel ? 1 : 0) | (logo ? 2 : 0) | (baselight ? 4 : 0);
+            _battApplied = "";
+        }
+
+        // One battery level through the real tick, then the live logo colour as "rr-gg-bb".
+        string GradientStep(int pct, StringBuilder sb)
+        {
+            _lastBatt = pct;
+            _lastCharge = Rz2.RzDevice.ChargeOnBattery;
+            _battApplied = "";
+            BatteryColourTick();
+            Thread.Sleep(100);
+            byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
+            if (live == null) return "null";
+            return live[6].ToString("x2") + "-" + live[7].ToString("x2") + "-" + live[8].ToString("x2");
+        }
+
+        // True when `hex` lies strictly inside the ramp between the two endpoint colours on at
+        // least one channel - i.e. it is a blend, not one of the steps.
+        static bool Between(string hex, string aHex, string bHex)
+        {
+            string[] h = hex.Split('-'), a = aHex.Split('-'), b = bHex.Split('-');
+            if (h.Length != 3 || a.Length != 3 || b.Length != 3) return false;
+            bool inside = false;
+            for (int i = 0; i < 3; i++)
+            {
+                int v = Convert.ToInt32(h[i], 16), av = Convert.ToInt32(a[i], 16), bv = Convert.ToInt32(b[i], 16);
+                int lo = Math.Min(av, bv), hi = Math.Max(av, bv);
+                if (v < lo || v > hi) return false;     // outside the ramp: not a blend
+                if (v > lo && v < hi) inside = true;
+            }
+            return inside;
         }
 
         void SendRaw()
@@ -2232,6 +3627,19 @@ namespace Rz3
             sb.AppendLine("dpiField=" + _dpi.Value + " pollField=" + (_poll.SelectedItem as string));
             sb.AppendLine("storedOnSelected=" + ((_dev.GetDpi(_profile) ?? new ushort[2])[0]) +
                 " pollStored=" + _dev.GetPollRate(_profile));
+            // What the Clutch DPI row claims, and what the clutch record actually holds.
+            byte[] cr = ReadClutchRecord();
+            sb.AppendLine("clutchField=" + _clutchDpi.Value + " clutchEnabled=" + _clutchDpi.Enabled +
+                " clutchState=" + (_clutchState != null ? _clutchState.Text : ""));
+            sb.AppendLine("clutchRecord=" + (cr == null ? "null" : BitConverter.ToString(cr)));
+            // Lighting is per profile: prove the tab follows the selection and reads that slot.
+            int lzx = 4;
+            byte[] lz = _dev.GetEffect(_profile, (byte)lzx);
+            sb.AppendLine("lightingEditing=" + (_rgbEditing != null ? _rgbEditing.Text : ""));
+            sb.AppendLine("lightingZone4=" + (lz == null ? "null" : BitConverter.ToString(lz)) +
+                " brightness=" + _dev.GetBrightness(_profile, (byte)lzx));
+            byte[] lz2 = _dev.GetEffect(_profile == 1 ? (byte)2 : (byte)1, (byte)lzx);
+            sb.AppendLine("otherSlotZone4=" + (lz2 == null ? "null" : BitConverter.ToString(lz2)));
             return sb.ToString();
         }
 
@@ -2295,6 +3703,41 @@ namespace Rz3
             _dev.SetPollRate(other, (ushort)(beforePoll > 0 ? beforePoll : 1000));
             if (before >= 100) { _dpiWanted[other] = before; SaveDpiWanted(); }
             sb.AppendLine("restored=" + before + "/" + beforePoll);
+            return sb.ToString();
+        }
+
+        // Headless proof for the Clutch DPI path: read the record, push a different value through
+        // the same code the Apply button runs, read it back, then restore the original value.
+        // This is the test that fails on 1.0.1 (the field was never written at all).
+        public string ClutchTest()
+        {
+            StringBuilder sb = new StringBuilder();
+            if (_dev == null) return "no device\n";
+            int old = -1;
+            byte[] before = ReadClutchRecord();
+            sb.AppendLine("profile=" + _profile + " layer=" + _mode + " uiField=" + _clutchDpi.Value);
+            sb.AppendLine("recordBefore=" + (before == null ? "null" : BitConverter.ToString(before)));
+            if (before == null || before.Length == 0) return sb.AppendLine("no clutch record").ToString();
+            if (before[0] == OutTypes.Sensitivity && before.Length >= 6) old = (before[2] << 8) | before[3];
+
+            int target = old == 800 ? 1000 : 800;
+            _clutchDpi.Value = target;
+            ApplyProfileSettings(true);
+            sb.AppendLine("applyMessage=" + (_lastApply ?? "").Replace("\r", " ").Replace("\n", " | "));
+
+            byte[] after = ReadClutchRecord();
+            int stored = (after != null && after.Length >= 6) ? ((after[2] << 8) | after[3]) : -1;
+            sb.AppendLine("target=" + target + " recordAfter=" + (after == null ? "null" : BitConverter.ToString(after)) + " stored=" + stored);
+            sb.AppendLine("written=" + (stored == target));
+
+            if (old > 0)
+            {
+                _clutchDpi.Value = old;
+                ApplyProfileSettings(true);
+                byte[] back = ReadClutchRecord();
+                int now = (back != null && back.Length >= 6) ? ((back[2] << 8) | back[3]) : -1;
+                sb.AppendLine("restoreTo=" + old + " stored=" + now + " restored=" + (now == old));
+            }
             return sb.ToString();
         }
 
@@ -2887,11 +4330,18 @@ namespace Rz3
                         }
                     case "lighttoggle":
                         {
-                            byte[] r = _dev.Transact(0x0F, 0x82, new byte[] { 0x00, 0x04, 0x00, 0x00, 0x00, 0x00 }, 0x06);
-                            int fx = (r != null && r[0] == 0x02) ? r[10] : -1;
-                            if (fx == 0) { _dev.EffectSpectrum(0); return "lighting on"; }
-                            _dev.EffectOff(0);
-                            return "lighting off";
+                            // Toggle the active profile's own record (slot = active id), all zones.
+                            int act = -1;
+                            try { act = _dev.ActiveProfile(); } catch { }
+                            byte slot = act > 0 ? (byte)act : RzDevice.LightSlotLive;
+                            byte[] rec = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
+                            bool isOff = rec != null && rec[2] == 0x00;
+                            foreach (byte z in LightZones)
+                            {
+                                if (isOff) _dev.EffectSpectrum(slot, z); else _dev.EffectOff(slot, z);
+                                Thread.Sleep(30);
+                            }
+                            return isOff ? "lighting on" : "lighting off";
                         }
                 }
             }
@@ -3532,8 +4982,9 @@ namespace Rz3
             {
                 if (!onAc && _pwPolicy.LightOffOnBattery)
                 {
-                    // bölge 0, efekt kapalı
-                    _dev.Raw(0x0F, 0x02, new byte[] { 0x00, 0x00 });
+                    // Brightness 0, not effect Off: the stored effect record stays untouched, so
+                    // Dominant mode has nothing to fight and plugging back in restores the colour.
+                    SetAllBrightness(0);
                     _pwStatus.Text = "Lighting off (on battery)";
                     return;
                 }
@@ -3552,15 +5003,20 @@ namespace Rz3
             catch (Exception ex) { _pwStatus.Text = "lighting apply failed: " + ex.Message; }
         }
 
-        // The lighting zones this firmware exposes (0F/80 reports 01, 04, 0A). Led 0 means "all"
-        // but is not honoured everywhere on this model, so each zone is written explicitly.
-        static readonly byte[] Zones = { 0x01, 0x04, 0x0A };
-
+        // Power policy writes brightness only (never the effect record), so Dominant mode - which
+        // compares effect records - does not fight the dimming. Slot is the active profile.
         void SetAllBrightness(byte percent)
         {
-            foreach (byte z in Zones)
+            int act = -1;
+            try { act = _dev.ActiveProfile(); } catch { }
+            byte slot = act > 0 ? (byte)act : _profile;
+            bool batt = _rgbBattOn != null && _rgbBattOn.Checked;
+            foreach (byte z in LightZones)
             {
-                try { _dev.SetBrightness(z, percent); } catch { }
+                // The battery-colour zones carry their own brightness; dimming them here would
+                // fight the ramp every time the power policy runs.
+                if (batt && BattZoneOwned(z)) continue;
+                try { _dev.SetBrightness(slot, z, percent); } catch { }
                 Thread.Sleep(30);
             }
         }
@@ -4503,6 +5959,10 @@ namespace Rz3
                 }
             }
             sb.AppendLine("issues=" + issues);
+            if (_clutchState != null)
+                sb.AppendLine("clutch row: numeric visible=" + _clutchDpi.Visible + " enabled=" + _clutchDpi.Enabled +
+                    " at=" + _clutchDpi.Bounds + ", state label visible=" + _clutchState.Visible +
+                    " size=" + _clutchState.Width + "x" + _clutchState.Height + " text='" + Trim(_clutchState.Text, 70) + "'");
             return sb.ToString();
         }
 
@@ -4703,6 +6163,41 @@ namespace Rz3
             check("win shortcut preset rejects unknown", WinShortcuts.Match(0x08, 0x01) < 0);
             check("factory record for wheel is the mouse button", MapTable.FactoryRecord(0x03) != null &&
                 MapTable.FactoryRecord(0x03)[0] == OutTypes.MouseButton);
+            // The clutch DPI is not a settings block: it is one mapping record (class 02/0C,
+            // outType 0x06, data [0x05, x16, y16]). Encoding it wrong is what made the field
+            // look applied while the device kept its old value.
+            MapEntry clutchEntry = new MapEntry("clutch", 0x0F, "clutch");
+            clutchEntry.OutType = OutTypes.Sensitivity;
+            clutchEntry.Mode = 0;
+            clutchEntry.Data = new byte[] { 0x05, 0x02, 0x58, 0x02, 0x58 };
+            byte[] clutchArgs = clutchEntry.Args(3);
+            check("clutch record args", clutchArgs.Length == 10 && clutchArgs[0] == 3 && clutchArgs[1] == 0x0F &&
+                clutchArgs[2] == 0 && clutchArgs[3] == 0x06 && clutchArgs[4] == 5 && clutchArgs[5] == 0x05 &&
+                ((clutchArgs[6] << 8) | clutchArgs[7]) == 600 && ((clutchArgs[8] << 8) | clutchArgs[9]) == 600);
+            check("clutch row index", ClutchIndex >= 0 && MapTable.InputIds[ClutchIndex] == 0x0F);
+
+            // Lighting records: a read record is [00, zone, effect, p1, p2, p3, r, g, b] while a
+            // write payload is [effect, p1, p2, p3(, r, g, b)]. Getting this offset wrong makes
+            // every "did the device keep it?" check lie.
+            byte[] liveRec = { 0x00, 0x0A, 0x01, 0x00, 0x00, 0x01, 0x00, 0x80, 0xFF };
+            byte[] staticPayload = { 0x01, 0x00, 0x00, 0x01, 0x00, 0x80, 0xFF };
+            check("lighting record matches its payload", SameEffect(liveRec, staticPayload));
+            byte[] otherColour = { 0x01, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00 };
+            check("lighting: different colour is a mismatch", !SameEffect(liveRec, otherColour));
+            byte[] spectrumPayload = { 0x03, 0x00, 0x00, 0x00 };
+            byte[] spectrumRec = { 0x00, 0x04, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+            check("lighting: spectrum payload matches", SameEffect(spectrumRec, spectrumPayload));
+            check("lighting: hex payload round trip", HexBytes(staticPayload) == "01-00-00-01-00-80-ff" &&
+                ParseHexBytes("01-00-00-01-00-80-ff").Length == 7);
+            // Battery ramp: the blend must pass through the midpoint and keep the endpoints exact.
+            byte[] cRed = StaticPayload(0xFF, 0x00, 0x00);
+            byte[] cAmber = StaticPayload(0xFF, 0xB0, 0x00);
+            byte[] cHalf = BlendPayload(cRed, cAmber, 0.5);
+            check("lighting: battery blend midpoint", cHalf.Length == 7 && cHalf[4] == 0xFF && cHalf[5] == 0x58 && cHalf[6] == 0x00);
+            check("lighting: battery blend endpoints", BlendPayload(cRed, cAmber, 0)[5] == 0x00 &&
+                BlendPayload(cRed, cAmber, 1)[5] == 0xB0);
+            check("lighting: blend detection", Between("ff-58-00", "ff-00-00", "ff-b0-00") &&
+                !Between("ff-b0-00", "ff-00-00", "ff-b0-00"));
 
             // UI preferences round trip (tray options)
             bool oldPref = UiPrefs.GetBool("test.probe", false);
@@ -5200,6 +6695,42 @@ namespace Rz3
                 Thread.Sleep(1200);
                 Application.DoEvents();
                 System.IO.File.WriteAllText("rz3_dpitest.txt", f.DpiTest());
+                f.Close();
+                return;
+            }
+            if (args.Length > 0 && args[0] == "--clutchtest")
+            {
+                Application.EnableVisualStyles();
+                MainForm f = new MainForm();
+                f.Show();
+                Application.DoEvents();
+                Thread.Sleep(1200);
+                Application.DoEvents();
+                System.IO.File.WriteAllText("rz3_clutchtest.txt", f.ClutchTest());
+                f.Close();
+                return;
+            }
+            if (args.Length > 0 && args[0] == "--rgbtest")
+            {
+                Application.EnableVisualStyles();
+                MainForm f = new MainForm();
+                f.Show();
+                Application.DoEvents();
+                Thread.Sleep(1500);
+                Application.DoEvents();
+                System.IO.File.WriteAllText("rz3_rgbtest.txt", f.RgbTest());
+                f.Close();
+                return;
+            }
+            if (args.Length > 0 && args[0] == "--battcolortest")
+            {
+                Application.EnableVisualStyles();
+                MainForm f = new MainForm();
+                f.Show();
+                Application.DoEvents();
+                Thread.Sleep(1500);
+                Application.DoEvents();
+                System.IO.File.WriteAllText("rz3_battcolortest.txt", f.BatteryColourTest());
                 f.Close();
                 return;
             }

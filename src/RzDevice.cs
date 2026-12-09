@@ -499,59 +499,90 @@ namespace Rz2
         }
 
         // ---- brightness / effects --------------------------------------
-        public void SetBrightness(byte led, byte value)   // led 0=all,1=wheel,4=logo
+        // Extended-matrix lighting is addressed by PROFILE SLOT in the first argument:
+        //   0    = apply live only (visible now, nothing stored)
+        //   1..5 = that onboard profile's stored lighting record (+ applied if it is active)
+        // The old code always sent 0x01, so every write landed on profile 1 and the device looked
+        // "global"; reads were just as blind. Measured 01.12.2026 (docs/RGB-MEKANIZMA.md).
+        public const byte LightSlotLive = 0x00;
+
+        public bool SetBrightness(byte slot, byte led, byte value)
         {
-            Transact(0x0F, 0x04, new byte[] { 0x01, led, value }, 0x03);
+            return Ok(Transact(0x0F, 0x04, new byte[] { slot, led, value }, 0x03));
         }
-        public int GetBrightness(byte led)
+
+        public int GetBrightness(byte slot, byte led)
         {
-            byte[] r = Transact(0x0F, 0x84, new byte[] { 0x01, led, 0x00 }, 0x03);
+            byte[] r = Transact(0x0F, 0x84, new byte[] { slot, led, 0x00 }, 0x03);
             if (!Ok(r)) return -1;
             return r[10];
         }
-        public void EffectNone(byte led)
+
+        // One effect record: [effect, p1, p2, p3] (6-byte effects) or [effect, p1, p2, p3, r, g, b].
+        public bool SetEffect(byte slot, byte zone, byte[] payload)
         {
-            Transact(0x0F, 0x02, new byte[] { 0x01, led, 0x00, 0x00, 0x00, 0x00 }, 0x06);
+            if (payload == null || payload.Length < 4 || payload.Length > 7) return false;
+            byte[] args = new byte[2 + payload.Length];
+            args[0] = slot;
+            args[1] = zone;
+            Array.Copy(payload, 0, args, 2, payload.Length);
+            return Ok(Transact(0x0F, 0x02, args, (byte)args.Length));
         }
-        public void EffectSpectrum(byte led)
+
+        // Reads one zone's record as [zone, effect, p1, p2, p3, (r, g, b)] (9 bytes, zero padded).
+        public byte[] GetEffect(byte slot, byte zone)
         {
-            Transact(0x0F, 0x02, new byte[] { 0x01, led, 0x03, 0x00, 0x00, 0x00 }, 0x06);
+            byte[] r = Transact(0x0F, 0x82, new byte[] { slot, zone, 0x00, 0x00, 0x00, 0x00 }, 0x06);
+            if (!Ok(r)) return null;
+            byte[] a = new byte[9];
+            Array.Copy(r, 8, a, 0, 9);
+            return a;
         }
-        public void EffectWave(byte led, byte direction)
-        {
-            if (direction > 2) direction = 2;
-            Transact(0x0F, 0x02, new byte[] { 0x01, led, 0x04, direction, 0x28, 0x00 }, 0x06);
-        }
-        public void EffectStatic(byte led, byte r, byte g, byte b)
-        {
-            Transact(0x0F, 0x02, new byte[] { 0x01, led, 0x01, 0x00, 0x00, 0x01, r, g, b }, 0x09);
-        }
-        // Arm custom-frame mode, then paint all 13 columns in one report.
-        public void CustomFrame(byte[] rgb39)
+
+        public bool EffectOff(byte slot, byte zone) { return SetEffect(slot, zone, new byte[] { 0x00, 0x00, 0x00, 0x00 }); }
+        public bool EffectStatic(byte slot, byte zone, byte r, byte g, byte b) { return SetEffect(slot, zone, new byte[] { 0x01, 0x00, 0x00, 0x01, r, g, b }); }
+        public bool EffectSpectrum(byte slot, byte zone) { return SetEffect(slot, zone, new byte[] { 0x03, 0x00, 0x00, 0x00 }); }
+        public bool EffectWave(byte slot, byte zone, byte direction) { return SetEffect(slot, zone, new byte[] { 0x04, (byte)Math.Min(2, (int)direction), 0x28, 0x00 }); }
+        // Random breathing: the firmware picks the colours.
+        public bool EffectBreathing(byte slot, byte zone, byte rate) { return SetEffect(slot, zone, new byte[] { 0x02, 0x00, rate, 0x00 }); }
+        // Single-colour breathing needs the 9-byte form; the old 6-byte write stored no colour.
+        public bool EffectBreathingColor(byte slot, byte zone, byte rate, byte r, byte g, byte b) { return SetEffect(slot, zone, new byte[] { 0x02, 0x01, rate, 0x01, r, g, b }); }
+        // Reactive (afterglow when the button is pressed). 9 bytes: speed + one colour.
+        public bool EffectReactive(byte slot, byte zone, byte speed, byte r, byte g, byte b) { return SetEffect(slot, zone, new byte[] { 0x05, 0x00, speed, 0x01, r, g, b }); }
+
+        // Arm custom-frame mode, then paint all 13 columns in one report. Both reports carry the
+        // same slot byte, so a frame can be stored into a profile that is not active.
+        public bool CustomFrame(byte slot, byte[] rgb39)
         {
             if (rgb39 == null || rgb39.Length != 39) throw new ArgumentException("Need 13 RGB triples.");
-            Transact(0x0F, 0x02, new byte[] { 0x00, 0x00, 0x08 }, 0x0C);
+            bool armed = Ok(Transact(0x0F, 0x02, new byte[] { slot, 0x00, 0x08 }, 0x0C));
             byte[] args = new byte[5 + 39];
+            args[0] = slot;
             args[2] = 0x00;   // row
             args[3] = 0x00;   // start column
             args[4] = 0x0C;   // stop column (inclusive)
             Array.Copy(rgb39, 0, args, 5, 39);
-            Transact(0x0F, 0x03, args, 0x47);
+            return armed && Ok(Transact(0x0F, 0x03, args, 0x47));
         }
 
-        // ---- extra effects (ids measured on the device: 0/1/2/3/4/5/8 accepted) ----
-        public void EffectOff(byte led)
+        // Region list: 5-byte records [zone, 19, 03, 01, ledCount], zeros end the list.
+        public byte[] EffectZones()
         {
-            Transact(0x0F, 0x02, new byte[] { 0x01, led, 0x00, 0x00, 0x00, 0x00 }, 0x06);
+            byte[] r = Transact(0x0F, 0x80, new byte[0], 0x00);
+            return Ok(r) ? r : null;
         }
-        public void EffectBreathing(byte led, byte rate)
+
+        // Fractions the firmware lists for one region: [zone, 00, 01, 02, 03, 05, 08].
+        // Returns the ids only, or null when the read fails.
+        public byte[] EffectList(byte zone)
         {
-            Transact(0x0F, 0x02, new byte[] { 0x01, led, 0x02, 0x00, rate, 0x00 }, 0x06);
-        }
-        // Effect id 5: accepted by firmware, semantics unverified (reactive/fire family).
-        public void EffectReactive(byte led, byte rate)
-        {
-            Transact(0x0F, 0x02, new byte[] { 0x01, led, 0x05, 0x00, rate, 0x00 }, 0x06);
+            byte[] r = Transact(0x0F, 0x81, new byte[] { zone }, 0x50);
+            if (!Ok(r)) return null;
+            int n = r[5];
+            if (n < 2) return new byte[0];
+            byte[] ids = new byte[n - 1];
+            Array.Copy(r, 9, ids, 0, n - 1);
+            return ids;
         }
 
         // ---- scroll modes: 0 = tactile, 1 = free spin, 2 = micro tactile ----

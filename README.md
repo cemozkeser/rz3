@@ -48,9 +48,9 @@ including the button-mapping command Razer never documented. That is documented 
 | **Profiles** | List, activate, create, clone, rename and delete the mouse's onboard profiles (up to 5). |
 | **Buttons** | Map any of 13 physical inputs, per profile, in two independent layers (normal / Hypershift), to a keyboard key, mouse button, DPI action, profile switch, media key, lighting toggle or side-scroll. |
 | **Host actions** | Anything the firmware *cannot* do — multi-step key sequences, delays, held keys, turbo, toggles, launching programs, typing text, 23 Windows commands — runs on the PC, triggered by a spare key the mouse sends. |
-| **Profile settings** | DPI (per stage), DPI-clutch value, polling rate, written into the per-profile table. |
+| **Profile settings** | DPI (per stage), polling rate, and the DPI-clutch value — that one lives in the clutch button's own mapping record, per profile and layer. |
 | **Device (global)** | Scroll feel (tactile / free-spin / micro), acceleration, Smart Reel, power settings — device-wide. |
-| **Lighting** | Zone, effect, direction, rate, brightness, colour. |
+| **Lighting** | Per-profile colour: zone, effect (static, breathing, spectrum, wave, reactive glow), direction, speed, brightness; 12 presets, live preview, *Dominant* mode that re-applies Rz3's colour when another RGB program changes it, and **battery colours** (colour follows charging / full / battery level, Hardware-Sync style). |
 | **Power** | Sleep timeout, low-battery warning threshold, live battery and link state. |
 | **Tray** | Runs invisibly with a battery gauge in the notification area; optional start with Windows. |
 | **Raw command** | Send any `class/cmd/args` triple to the device and read the reply — the tool used to discover everything above. |
@@ -201,10 +201,29 @@ is not.
 
 ### Profile settings and Device (global)
 
-DPI stages, DPI-clutch value and polling rate are per profile; scroll behaviour and power
-settings are device-wide. Polling rate has its own **Measure current rate** button because the
-firmware echoes back any value it is given — Rz3 counts real reports per second rather than
-trusting the acknowledgement.
+DPI stages and polling rate are per profile; scroll behaviour and power settings are
+device-wide. The DPI-clutch value is per profile **and layer**, because the firmware keeps it
+inside the clutch button's mapping record (`outType 0x06`, `05, x16, y16`) rather than in the
+DPI table — *Apply* writes that record and reads it back before reporting success. Polling rate
+has its own **Measure current rate** button because the firmware echoes back any value it is
+given — Rz3 counts real reports per second rather than trusting the acknowledgement.
+
+**Lighting is per profile too.** The firmware stores one lighting record per onboard profile and
+the profile switch applies it, so the Lighting tab always edits the selected profile and shows
+which one (`0F/02`'s first argument is that slot: `0` writes the LEDs live without storing).
+That addressing is also why other RGB software appears to "forget" its colour: OpenRGB writes
+slot 0, and the next profile switch puts the stored record back. **Dominant** mode closes the
+loop for Rz3 — it compares the active profile's live LEDs with the record Rz3 stored and
+re-applies it when something else has changed them. Presets and the Dominant preferences live in
+`rz3_rgb.json` next to the program.
+
+**Battery colours** work like OpenRGB's Hardware Sync, with the mouse's battery as the sensor:
+one colour while charging, one when full, and a ramp (high / medium / low) on battery whose
+thresholds and brightness are configurable. The ramp blends between the steps by default, so the
+colour slides instead of jumping. The feature has its own page in the Lighting tab, can be bound
+to individual LEDs (scroll wheel / logo / base light) and writes the live layer only: the profile
+keeps its stored colour and gets it back when the feature is switched off. While it is on,
+Dominant mode and the dim-on-battery policy skip exactly the zones it owns.
 
 ### Raw command
 
