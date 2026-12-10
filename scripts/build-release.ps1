@@ -109,7 +109,8 @@ if (Test-Path $exeOut) { Remove-Item $exeOut -Force }
 # The .NET Framework compiler has no /version switch, so the file version is supplied the way
 # it always was for this compiler: as generated assembly attributes compiled next to the code.
 # This file is a build artifact (regenerated on every build), never edited by hand.
-$sources = @('Program.cs', 'Mapping.cs', 'RzDevice.cs', 'RateMeter.cs', 'HostEngine.cs', 'TrayIcon.cs', 'Version.cs')
+$sources = @('Program.cs', 'Mapping.cs', 'RzDevice.cs', 'RateMeter.cs', 'HostEngine.cs', 'TrayIcon.cs', 'Version.cs',
+    'IRzDevice.cs', 'DeviceSnapshot.cs', 'DeviceWorker.cs', 'FakeDevice.cs', 'DeviceProxy.cs')
 Step "generating version attributes ($numericVersion)"
 $attrFile = Join-Path $src 'AssemblyInfo.g.cs'
 @"

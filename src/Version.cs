@@ -23,7 +23,7 @@ namespace Rz3
     // ---------------------------------------------------------------------------------------
     public static class VersionInfo
     {
-        public const string Version = "1.3.1";
+        public const string Version = "1.4.0";
 
         // Read from the assembly attributes the build script injects (/version:1.0.0.0). Used
         // only to prove at run time that the binary and this source file agree; the constant
@@ -48,3 +48,4 @@ namespace Rz3
         public static string Short { get { return "Rz3 " + Version; } }
     }
 }
+

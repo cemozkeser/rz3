@@ -8,6 +8,54 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-10
+
+### Changed
+
+- **All device I/O now runs on a dedicated worker thread.** The UI (and the host engine) no
+  longer blocks on HID feature reports: the rhythmic 2-second GUI stutter is gone. A new
+  `DeviceWorker` owns the device exclusively (one handle, serialised commands), the UI reads an
+  immutable `DeviceSnapshot`, and writes/loads run as async commands whose results are applied
+  back on the UI thread. The hidden two-thread device access (UI timers + host-action device
+  actions) is closed by construction.
+- The Battery colours tab is now driven by a clear **"Enable battery colours"** switch: with it
+  off the whole tab is greyed out, with it on everything is live.
+
+### Added
+
+- `IRzDevice` transport interface plus a `FakeDevice` so the worker, the snapshot and the command
+  queue are tested headlessly (65 logic tests).
+- `--workertest` lab switch: exercises the worker + proxy against the real device.
+- The profile list, names and lighting/scroll/power loads now refresh asynchronously and a
+  selection generation counter drops stale results after fast profile switches.
+
+### Fixed
+
+- **Battery colours lost on profile cycling.** Profile 1 used to double as the default ramp, so
+  its own setting was rewritten whenever another profile saved and a profile's "off" mask was
+  never stored. Profiles now keep independent masks and colours, and reading a profile no longer
+  pollutes the saved config.
+- **Battery LED dim/bright pumping.** The unconditional 60-second re-assert was removed; the
+  drift check compares the effect (not the brightness), so the firmware's own idle dimming is no
+  longer fought.
+- Duplicate `GetSmartReel` device read removed.
+- The tray icon is only re-rendered when its inputs (battery %, charging, battery display)
+  change instead of on every battery poll.
+- **Edits no longer "jump back".** Background loads never repaint a mapping row the user is
+  editing, and a profile change no longer reloads over unsaved rows; the lighting, host-action
+  and profile-settings tabs get the same protection. The 4-second status-label repaint timer was
+  removed (labels now change only on real events).
+- **The battery LED no longer fades to dark.** This firmware steps a zone's brightness down after
+  every write; the 1.4 code wrote the battery colour on every sleep/wake reconnect and on every
+  battery-percent jitter. Battery-colour applies are now paced by the "Check every" setting and
+  the reconnect force-apply was removed (the drift check restores the colour after a wake).
+- **"Assign bottom profile button" now writes NEXT PROFILE to every profile, both layers.** The
+  old "cycle up" assignment only covered the selected profile and this firmware runs it as a
+  first↔last toggle, which stalled the chain. Each profile's button now calls the next one, so
+  pressing it always advances and wraps around the whole set.
+- **Profile add/delete/rename/activate update the PROFILES tab instantly** (the row, the selection
+  and the banners), and the newly created/cloned profile is selected right away again.
+
 ## [1.3.1] — 2026-12-09
 
 ### Fixed
@@ -172,6 +220,7 @@ model tested, unsigned binaries (SmartScreen warning), host actions need Rz3 run
 polling ceiling on this hardware, and some firmware commands simply do not exist on this
 revision and are reported as unsupported rather than faked.
 
-[Unreleased]: https://github.com/cemozkeser/rz3/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/cemozkeser/rz3/compare/v1.3.1...HEAD
+[1.4.0]: https://github.com/cemozkeser/rz3/releases/tag/v1.4.0
 [1.0.0]: https://github.com/cemozkeser/rz3/releases/tag/v1.0.0
 [1.0.1]: https://github.com/cemozkeser/rz3/releases/tag/v1.0.1

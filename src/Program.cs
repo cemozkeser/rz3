@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Rz2;
 
@@ -37,7 +38,12 @@ namespace Rz3
 
     public class MainForm : Form
     {
-        RzDevice _dev;
+        // 1.4: normal mode holds a DeviceProxy (every call routed through the DeviceWorker, the
+        // single owner of the device); lab switches hold the raw RzDevice, exactly as before.
+        Rz2.IRzDevice _dev;
+        DeviceWorker _worker;
+        bool _lab;
+        bool _connected;
         readonly List<MapEntry> _map = MapTable.CreateDefaults();
         readonly bool[] _dirty = new bool[MapTable.InputKeys.Length];
         List<byte> _profileIds = new List<byte>();
@@ -86,24 +92,37 @@ namespace Rz3
         readonly Dictionary<byte, Dictionary<byte, RgbState>> _rgbDesired = new Dictionary<byte, Dictionary<byte, RgbState>>();
         readonly List<RgbPreset> _rgbPresets = new List<RgbPreset>();
         bool _rgbLoading;
+        bool _rgbDirty;   // 1.4: the user has pending lighting edits - async refreshes must not repaint
         bool _rgbOverrideSaved;   // loaded before the Lighting page exists
         bool _rgbBattSaved;       // ditto, for the battery-colour checkbox
         bool _quietApply;         // headless tests must not open dialogs
         // ---- battery colours: the mouse's own charge state drives a colour ramp, the same idea
         // as OpenRGB's Hardware Sync, but the sensor is the mouse's battery instead of the CPU ----
         CheckBox _rgbBattOn;
-        Button _battBtnCharge, _battBtnFull, _battBtnHigh, _battBtnMid, _battBtnLow;
-        NumericUpDown _battBright, _battMidPct, _battLowPct;
-        Label _battStatus;
+        Button _battBtnCharge, _battBtnFull, _battBtnHigh, _battBtnMid, _battBtnLow, _battApply;
+        NumericUpDown _battBright, _battMidPct, _battLowPct, _battCheckEvery;
+        Label _battStatus, _zoneBattNote, _battNote;
         CheckBox _battZoneWheel, _battZoneLogo, _battZoneBase, _battGrad;
         int _battZoneMask = 7;        // bit0 scroll wheel, bit1 logo, bit2 base light
         bool _battGradient = true;    // blend between the state colours instead of jumping
         readonly Dictionary<string, byte[]> _battColours = new Dictionary<string, byte[]>();
+        // Battery colours are per profile, exactly like the profile lighting: the same mouse
+        // profile keeps its own ramp and its own zone selection. _battColours is only the
+        // template/default set (older configs and fresh profiles start from it).
+        readonly Dictionary<byte, Dictionary<string, byte[]>> _battByProfile = new Dictionary<byte, Dictionary<string, byte[]>>();
+        readonly Dictionary<byte, int> _battZonesByProfile = new Dictionary<byte, int>();
+        byte _battEditing = 1;        // profile shown in the Battery colours tab
+        byte _battActive = 1;         // profile the mouse is actually running
+        int _battCheckSec = 15;       // how often the live layer is inspected for drift
         int _battBrightness = 85;
         int _battMidThreshold = 60;
         int _battLowThreshold = 20;
         string _battApplied = "";
-        DateTime _battAppliedAt = DateTime.MinValue;
+        // "LED max brightness on battery mode" as reported by the device (0-100). Writing above it
+        // makes the firmware pull the LED back, which shows up as a flicker, so lighting writes are
+        // clamped to it while the mouse runs on its own battery.
+        int _capBatt = 85;
+        DateTime _lightAliveAt = DateTime.MinValue;
         // Zones the firmware exposes (0F/80 reports 01, 04, 0A). Zone 0 writes "all" but cannot
         // be read back, so every read walks these three.
         static readonly byte[] LightZones = { 0x01, 0x04, 0x0A };
@@ -201,16 +220,33 @@ namespace Rz3
             // Battery polling was 20 s, which left the UI showing a stale percentage for a long
             // time after the mouse changed link. 8 s is cheap (two feature reads) and keeps the
             // tray honest.
-            _battTimer = new System.Windows.Forms.Timer { Interval = 8000 };
-            _battTimer.Tick += delegate
-            {
-                RefreshBattery();
-                RefreshPowerTabIfIdle();
-            };
+            // The mouse's charge state is polled on the same pace as the battery-colour check: a
+            // query every couple of seconds is a lot of HID traffic for a value that changes once a
+            // minute, and the user can stretch it further with "Check every" in the battery tab.
+            _battTimer = new System.Windows.Forms.Timer { Interval = Math.Max(2, _battCheckSec) * 1000 };
+            _battTimer.Tick += delegate { RefreshBattery(); HandleBatteryInterval(); RefreshPowerTabIfIdle(); };
             _reconTimer = new System.Windows.Forms.Timer { Interval = 2500 };
             _reconTimer.Tick += delegate { TryReattach(); };
             _watchTimer = new System.Windows.Forms.Timer { Interval = 1200 };
             _watchTimer.Tick += delegate { WatchActiveProfile(); };
+
+            // -------------------------------------------------------------------------------
+            // Rz3 1.4: in normal mode (GUI / tray) the DeviceWorker owns the device; the UI
+            // talks to a DeviceProxy that routes every call through it, so no thread but the
+            // worker ever touches the HID handle. Lab switches (--probe, --selftest, ...) keep
+            // the raw transport path: they test the transport itself and must not fight the
+            // worker over the device.
+            // -------------------------------------------------------------------------------
+            string[] cla = Environment.GetCommandLineArgs();
+            _lab = cla.Length > 1 && cla[1].StartsWith("--") && cla[1] != "--tray";
+            if (!_lab)
+            {
+                _worker = new DeviceWorker(delegate { return RzDevice.Find(); });
+                _worker.SnapshotChanged += delegate(DeviceSnapshot s) { OnSnapshot(s); };
+                _dev = new DeviceProxy(_worker);
+                _worker.BatteryPollSeconds = Math.Max(2, Math.Min(300, _battCheckSec));
+                UpdateWorkerLightingPoll();
+            }
 
             // Raw Input sinks (mouse reports for the rate meter, F13..F24 triggers for the engine)
             // and the engine itself. All of it starts with the window handle, never with a hook.
@@ -237,6 +273,7 @@ namespace Rz3
                     return;
                 }
                 try { if (_engineTimer != null) { _engineTimer.Stop(); _engineTimer.Dispose(); _engineTimer = null; } } catch { }
+                try { if (_worker != null) { _worker.Dispose(); _worker = null; } } catch { }
                 try { _host.Dispose(); } catch { }
                 try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; } } catch { }
                 try { if (_showEvent != null) { _showEvent.Set(); _showEvent.Close(); _showEvent = null; } } catch { }
@@ -346,18 +383,34 @@ namespace Rz3
         }
 
         // Rebuilds the tray icon and tooltip from the last battery reading.
+        // The tray icon is drawn pixel by pixel, so it is re-rendered only when its inputs change
+        // (battery %, charging state, battery display). The tooltip updates on every call.
+        int _trayIconBatt = int.MinValue;
+        int _trayIconChg = int.MinValue;
+        bool _trayIconShow;
+        bool _trayIconBuilt;
+
         void UpdateTray()
         {
             if (_tray == null) return;
             bool wasVisible = false;
             try { wasVisible = _tray.Visible; } catch { }
-            try
+            bool needIcon = !_trayIconBuilt || _tray.Icon == null ||
+                _trayIconBatt != _lastBatt || _trayIconChg != _lastChg || _trayIconShow != _trayShowBattery;
+            if (needIcon)
             {
-                Icon old = _tray.Icon;
-                _tray.Icon = TrayIconFactory.Build(_trayShowBattery, _lastBatt, _lastChg == 1);
-                if (old != null) old.Dispose();
+                try
+                {
+                    Icon old = _tray.Icon;
+                    _tray.Icon = TrayIconFactory.Build(_trayShowBattery, _lastBatt, _lastChg == 1);
+                    if (old != null) old.Dispose();
+                    _trayIconBatt = _lastBatt;
+                    _trayIconChg = _lastChg;
+                    _trayIconShow = _trayShowBattery;
+                    _trayIconBuilt = true;
+                }
+                catch { }
             }
-            catch { }
             string tip = "Rz3 - host actions";
             if (_trayShowTip)
             {
@@ -531,14 +584,15 @@ namespace Rz3
                     ", meter " + (_meter != null ? _meter.Status : "n/a"));
 
             // Hook and status keep-alive: a dropped hook means the buttons go dead while the app
-            // still looks fine, so re-install it and refresh the "last trigger" readout.
+            // still looks fine, so re-install it. The status label itself is NOT refreshed on a
+            // timer any more (feedback 10.12): labels only change on real events - profile
+            // change, write/apply/reconnect, a fired trigger - never on a blind 4 s repaint.
             _engineTimer = new System.Windows.Forms.Timer();
             _engineTimer.Interval = 4000;
             _engineTimer.Tick += delegate
             {
                 try { if (_host != null && !_host.HookAlive) _host.EnsureAttached(); } catch { }
                 try { EnsureTrayIcon(); } catch { }
-                try { RefreshHostStatus(); } catch { }
             };
             _engineTimer.Start();
 
@@ -564,6 +618,7 @@ namespace Rz3
             {
                 try { RgbOverrideTick(); } catch { }
                 try { BatteryColourTick(); } catch { }
+                try { KeepLightingAliveTick(); } catch { }
             };
             _rgbTimer.Start();
         }
@@ -813,7 +868,7 @@ namespace Rz3
             t.Controls.Add(new Label { Text = "" }, 0, 6);
             t.Controls.Add(b, 1, 6);
 
-            Button cyc = new Button { Text = "Assign bottom profile button: cycle profiles", Width = 340, Height = 26 };
+            Button cyc = new Button { Text = "Assign bottom profile button: next profile (every profile)", Width = 340, Height = 26 };
             cyc.Click += delegate { AssignProfileCycle(); };
             t.Controls.Add(new Label { Text = "" }, 0, 7);
             t.Controls.Add(cyc, 1, 7);
@@ -821,8 +876,9 @@ namespace Rz3
             Label cycNote = new Label
             {
                 Dock = DockStyle.Fill,
-                Text = "The profile button carries one action, so plain Next stops at the last profile. " +
-                       "The cycle variants wrap around; if the firmware ignores them, assign Next again."
+                Text = "Writes NEXT PROFILE into the bottom button of every profile, both layers: " +
+                       "each profile's button calls the next one, so pressing it always advances and " +
+                       "the chain wraps around the whole set."
             };
             t.Controls.Add(cycNote, 1, 8);
 
@@ -993,6 +1049,10 @@ namespace Rz3
                 ColorDialog d = new ColorDialog();
                 if (d.ShowDialog() == DialogResult.OK) SetColour(d.Color.R, d.Color.G, d.Color.B);
             };
+            _effect.SelectedIndexChanged += delegate { if (!_rgbLoading) _rgbDirty = true; };
+            _dir.SelectedIndexChanged += delegate { if (!_rgbLoading) _rgbDirty = true; };
+            _effRate.ValueChanged += delegate { if (!_rgbLoading) _rgbDirty = true; };
+            _bright.ValueChanged += delegate { if (!_rgbLoading) _rgbDirty = true; };
             _rgbStatus = new Label { Dock = DockStyle.Fill, ForeColor = SystemColors.GrayText, AutoEllipsis = true };
 
             AddRow(lt, 0, "Editing", _rgbEditing);
@@ -1027,6 +1087,7 @@ namespace Rz3
             {
                 if (_rgbLoading) return;
                 SaveRgbConfig();
+                UpdateWorkerLightingPoll();
                 _rgbStatus.Text = _rgbOverride.Checked
                     ? "Dominant: the profile's applied lighting is re-asserted every 2 s (press Apply once to record it)."
                     : "Dominant mode off - other RGB software may change the lighting freely.";
@@ -1055,6 +1116,7 @@ namespace Rz3
                 Dock = DockStyle.Fill,
                 Text = "One lighting record per profile; presets and Dominant mode live in rz3_rgb.json."
             };
+            _zoneBattNote = ln;
             lt.Controls.Add(ln, 1, 12);
 
             lp.Controls.Add(lt);
@@ -1078,12 +1140,14 @@ namespace Rz3
             {
                 Dock = DockStyle.Fill,
                 Checked = _rgbBattSaved,
-                Text = "Colour the LEDs below from the mouse battery"
+                Text = "Enable battery colours"
             };
             _rgbBattOn.CheckedChanged += delegate
             {
                 if (_rgbLoading) return;
                 SaveRgbConfig();
+                UpdateWorkerLightingPoll();
+                UpdateBatteryControls();
                 if (_rgbBattOn.Checked)
                 {
                     _battApplied = "";
@@ -1158,11 +1222,23 @@ namespace Rz3
                 SaveRgbConfig();
             };
             nrow.Controls.Add(_battLowPct);
+            nrow.Controls.Add(new Label { Text = "   Check every", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+            _battCheckEvery = new NumericUpDown { Minimum = 2, Maximum = 300, Value = _battCheckSec, Width = 55 };
+            _battCheckEvery.ValueChanged += delegate
+            {
+                if (_rgbLoading) return;
+                _battCheckSec = (int)_battCheckEvery.Value;
+                HandleBatteryInterval();
+                SaveRgbConfig();
+            };
+            nrow.Controls.Add(_battCheckEvery);
+            nrow.Controls.Add(new Label { Text = " s", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 0, 0) });
             bt.Controls.Add(new Label { Text = "Brightness / steps", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 4);
             bt.Controls.Add(nrow, 1, 4);
 
             FlowLayoutPanel arow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            arow.Controls.Add(MkButton("Apply now", delegate { _battApplied = ""; BatteryColourTick(); }));
+            _battApply = MkButton("Apply now", delegate { _battApplied = ""; BatteryColourTick(); });
+            arow.Controls.Add(_battApply);
             bt.Controls.Add(new Label { Text = "", Dock = DockStyle.Fill }, 0, 5);
             bt.Controls.Add(arow, 1, 5);
 
@@ -1170,16 +1246,17 @@ namespace Rz3
             bt.Controls.Add(new Label { Text = "Status", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 6);
             bt.Controls.Add(_battStatus, 1, 6);
 
-            Label note = new Label
+            _battNote = new Label
             {
                 Dock = DockStyle.Fill,
                 Text = "Only the ticked LEDs change. The profile keeps its own colour and gets it back when this is switched off.\n" +
                        "Charging/full need the cable or dock; through the dongle the level decides."
             };
-            bt.Controls.Add(note, 1, 7);
-            bt.SetColumnSpan(note, 1);
+            bt.Controls.Add(_battNote, 1, 7);
+            bt.SetColumnSpan(_battNote, 1);
 
             bp.Controls.Add(bt);
+            UpdateBatteryControls();
             return bp;
         }
 
@@ -1288,6 +1365,16 @@ namespace Rz3
 
         void Connect()
         {
+            if (_lab) { ConnectRaw(); return; }
+            // 1.4 normal mode: the worker owns the device. Reconnect = ask it to (re)connect;
+            // the post-connect loads run from OnSnapshot once the connected snapshot arrives.
+            if (_worker != null) { try { _worker.Post(new ConnectCommand()); } catch { } }
+        }
+
+        // The raw connection path, used by the lab switches (identical to the pre-1.4 behaviour).
+        // In normal mode the worker's TryConnectCore does the same job on its own thread.
+        void ConnectRaw()
+        {
             try
             {
                 if (_dev != null) { try { _dev.Close(); } catch { } _dev = null; }
@@ -1306,6 +1393,7 @@ namespace Rz3
                 _status.Text = _connText;
                 _reconTimer.Stop();
                 RefreshBattery();
+                try { int cap = _dev.MaxBrightnessOnBattery(); if (cap > 0 && cap <= 100) _capBatt = cap; } catch { }
                 _battTimer.Start();
                 _watchTimer.Start();
                 LoadProfiles();
@@ -1317,32 +1405,47 @@ namespace Rz3
                 LoadPowerTab();
                 PushWantedDpi();
                 // The mouse comes back from sleep showing its stored profile lighting again, so the
-                // battery colour has to be put back right away - waiting for the 60 s re-assert
-                // would leave the LED on the wrong colour after every wake.
+                // battery colour is put back right away on this LAB path (the test verifies the
+                // wake-restore). Normal mode deliberately lets the battery tick's drift check do
+                // this at its gated pace - see ApplyBatteryColourNow().
                 _battApplied = "";
-                _battAppliedAt = DateTime.MinValue;
-                try { if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick(); } catch { }
+                try { ApplyBatteryColourNow(); } catch { }
             }
             catch (Exception ex) { MarkLost("Error: " + ex.Message); }
         }
 
         // Cable pulled / dongle gone: keep the UI alive and poll until the mouse is back.
-        void MarkLost(string reason)
+        void MarkLostUi(string reason)
         {
-            if (_dev != null) { try { _dev.Close(); } catch { } _dev = null; }
             _lost = true;
             _connText = "";
-            _battTimer.Stop();
-            _watchTimer.Stop();
-            _bat.Text = "";
-            _charge.Text = "";
+            if (_battTimer != null) _battTimer.Stop();
+            if (_watchTimer != null) _watchTimer.Stop();
+            if (_bat != null) _bat.Text = "";
+            if (_charge != null) _charge.Text = "";
+            if (_status != null) _status.Text = reason + "   Waiting for the mouse...";
+        }
+
+        void MarkLost(string reason)
+        {
+            if (!_lab)
+            {
+                // 1.4: the worker owns the device and reconnects on its own poll; the UI just
+                // reflects the lost state and asks the worker to drop the dead handle.
+                MarkLostUi(reason);
+                if (_worker != null) { try { _worker.Post(new DisconnectCommand()); } catch { } }
+                return;
+            }
+            if (_dev != null) { try { _dev.Close(); } catch { } _dev = null; }
+            MarkLostUi(reason);
             if (_reconTimer != null && !_reconTimer.Enabled) _reconTimer.Start();
-            _status.Text = reason + "   Waiting for the mouse...";
         }
 
         // Tries to grab the device again; returns true when a handle is open.
         bool TryReattach()
         {
+            // 1.4 normal mode: the worker's poll reconnects; nothing to grab here.
+            if (!_lab) return _worker != null && _worker.Snapshot.Connected;
             if (_dev != null) return true;
             try
             {
@@ -1357,24 +1460,131 @@ namespace Rz3
             catch { return false; }
         }
 
+        // 1.4 normal mode: the worker publishes a snapshot; this reflects it on the UI thread.
+        // The transition to "connected" replays the same post-connect loads the raw path runs.
+        void OnSnapshot(DeviceSnapshot s)
+        {
+            if (!IsHandleCreated) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(delegate { OnSnapshot(s); })); } catch { }
+                return;
+            }
+            bool was = _connected;
+            _connected = s.Connected;
+            if (s.Connected && !was) OnDeviceConnected(s);
+            else if (!s.Connected && was)
+                MarkLostUi("Device stopped answering (moved between cable and dongle, asleep, or held by Synapse).");
+        }
+
+        void OnDeviceConnected(DeviceSnapshot s)
+        {
+            _lost = false;
+            string shortPath = s.DevicePath == null ? "" : s.DevicePath;
+            int h = shortPath.IndexOf('#');
+            if (h > 0 && shortPath.Length > h + 1) shortPath = shortPath.Substring(h + 1);
+            _connText = "Connected: " + shortPath + (string.IsNullOrEmpty(s.Firmware) ? "" : "   firmware " + s.Firmware);
+            _status.Text = _connText;
+            if (_reconTimer != null) _reconTimer.Stop();
+            RefreshBattery();
+            if (s.MaxBrightnessOnBattery > 0 && s.MaxBrightnessOnBattery <= 100) _capBatt = s.MaxBrightnessOnBattery;
+            if (_battTimer != null) _battTimer.Start();
+            if (_watchTimer != null) _watchTimer.Start();
+            LoadProfiles();
+            LoadDeviceState();
+            RefreshPowerProfileSupport();
+            LoadPowerTab();
+            PushWantedDpi();
+        }
+
+        // -------------------------------------------------------------------------------
+        // 1.4 snapshot access (F1b): hot-path reads come from the worker's snapshot in normal
+        // mode and from the raw device in lab mode. Writes always go through _dev (proxy or raw).
+        // -------------------------------------------------------------------------------
+        int CurrentActiveProfile()
+        {
+            if (_lab || _worker == null)
+            {
+                try { return _dev != null ? _dev.ActiveProfile() : -1; }
+                catch { return -1; }
+            }
+            return _worker.Snapshot.ActiveProfile;
+        }
+
+        int BatteryNow()
+        {
+            if (_lab || _worker == null)
+            {
+                try { return _dev != null ? _dev.Battery() : -1; }
+                catch { return -1; }
+            }
+            return _worker.Snapshot.Battery;
+        }
+
+        byte[] LiveEffect(byte zone)
+        {
+            if (_lab || _worker == null)
+            {
+                try { return _dev != null ? _dev.GetEffect(RzDevice.LightSlotLive, zone) : null; }
+                catch { return null; }
+            }
+            DeviceSnapshot s = _worker.Snapshot;
+            ZoneLight z = s == null ? null : s.LiveZone(zone);
+            if (z == null || z.Effect == null || z.Effect.Length == 0) return null;
+            return z.Effect;
+        }
+
+        int LiveBrightness(byte zone)
+        {
+            if (_lab || _worker == null)
+            {
+                try { return _dev != null ? _dev.GetBrightness(RzDevice.LightSlotLive, zone) : -1; }
+                catch { return -1; }
+            }
+            DeviceSnapshot s = _worker.Snapshot;
+            ZoneLight z = s == null ? null : s.LiveZone(zone);
+            return z == null ? -1 : z.Brightness;
+        }
+
+        // The worker polls the live LEDs only while something actually uses them (Dominant or
+        // battery colours), so an idle app never keeps the mouse busy.
+        void UpdateWorkerLightingPoll()
+        {
+            if (_worker == null) return;
+            _worker.LightingPollEnabled =
+                (_rgbOverride != null && _rgbOverride.Checked) ||
+                (_rgbBattOn != null && _rgbBattOn.Checked);
+        }
+
+        // Runs a device operation on the worker thread and resumes on the UI thread when it is
+        // done (async/await: the captured WinForms sync context does the marshaling). Used by the
+        // write buttons so a multi-zone write never blocks the UI.
+        async Task<DeviceResult> RunOnDeviceAsync(string name, Func<Rz2.IRzDevice, DeviceResult> body)
+        {
+            if (_worker == null) return DeviceResult.Fail(name + ": no worker");
+            return await _worker.Post(new WriteCommand(name, body));
+        }
+
         // The profile button on the mouse changes the active profile behind our back; follow it
         // unless the user is in the middle of editing rows of the current profile.
         void WatchActiveProfile()
         {
-            if (_dev == null || _loading || _tempSwitch) return;
+            if (_loading || _tempSwitch) return;
+            if (_lab && _dev == null) return;
+            if (!_lab && (_worker == null || !_worker.Snapshot.Connected)) return;
             if (_profileIds.Count == 0) { LoadProfiles(); return; }
-            int act = -1;
-            try { act = _dev.ActiveProfile(); } catch { }
+            int act = CurrentActiveProfile();
             if (act <= 0 || act == _activeProfile) return;
             bool dirty = false;
             for (int i = 0; i < _dirty.Length; i++) if (_dirty[i]) dirty = true;
             if (dirty)
             {
-                // Keep the user's selection; only remember the new active profile.
+                // Keep the user's selection AND their edits: reloading here would repaint the
+                // rows they are editing (the "reverts before I can apply" bug). Reconnect applies
+                // the pending rows and follows the mouse.
                 _activeProfile = act;
                 _status.Text = "Mouse switched to profile " + act + ". You have unsaved rows here; " +
                                "press Reconnect to follow (or keep editing profile " + _profile + ").";
-                LoadProfiles();
                 return;
             }
             // _activeProfile is left for LoadProfiles, which compares against the previous value
@@ -1390,12 +1600,20 @@ namespace Rz3
         // This re-reads them, but never while the user is editing a field.
         void RefreshPowerTabIfIdle()
         {
-            if (_pwSleep == null || _dev == null || _loading) return;
+            if (_pwSleep == null || _loading) return;
             try
             {
                 if (_pwSleep.Focused || _pwLow.Focused || _pwProfile.Focused) return;
             }
             catch { }
+            if (_lab || _worker == null) { RefreshPowerTabIfIdleRaw(); return; }
+            BeginRefreshPowerTabIfIdleAsync();
+        }
+
+        // Lab switches keep the synchronous read (raw _dev).
+        void RefreshPowerTabIfIdleRaw()
+        {
+            if (_dev == null) return;
             // Only fill a control that is disabled: a value the user already sees is not touched,
             // so the tab never jumps while it is being read.
             try
@@ -1424,7 +1642,60 @@ namespace Rz3
             RefreshPowerLive();
         }
 
+        async void BeginRefreshPowerTabIfIdleAsync()
+        {
+            bool wantSleep = !_pwSleep.Enabled;
+            bool wantLow = !_pwLow.Enabled;
+            bool wantProf = _pwProfileSupported && !_pwProfile.Enabled;
+            if (!wantSleep && !wantLow && !wantProf) { RefreshPowerLive(); return; }
+            ushort sleep = 0;
+            int low = -1, prof = -1;
+            DeviceResult r = await RunOnDeviceAsync("power-tab-idle", delegate(Rz2.IRzDevice dev)
+            {
+                try { if (wantSleep) sleep = dev.GetIdleTime(); } catch { }
+                try { if (wantLow) low = dev.GetLowBattery(); } catch { }
+                try { if (wantProf) prof = dev.GetPowerProfile(); } catch { }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) return;
+            if (wantSleep && sleep > 0 && !_pwSleep.Enabled)
+            {
+                _pwSleep.Value = Math.Max((int)_pwSleep.Minimum, Math.Min((int)_pwSleep.Maximum, (int)sleep));
+                _pwSleep.Enabled = true;
+            }
+            if (wantLow && low >= 0 && !_pwLow.Enabled) { _pwLow.Value = Math.Max(5, Math.Min(100, low)); _pwLow.Enabled = true; }
+            if (wantProf && prof >= 0 && prof <= 2 && !_pwProfile.Enabled) { _pwProfile.SelectedIndex = prof; _pwProfile.Enabled = true; }
+            RefreshPowerLive();
+        }
+
         void RefreshBattery()
+        {
+            if (_lab) { RefreshBatteryRaw(); return; }
+            // 1.4: the worker polls battery/charge/link on its own thread; the UI only mirrors
+            // the snapshot. Failure detection lives in the worker's poll (two failed battery
+            // reads drop the device and publish a dark snapshot).
+            DeviceSnapshot s = _worker != null ? _worker.Snapshot : DeviceSnapshot.Empty;
+            if (!s.Connected || s.Battery < 0)
+            {
+                _bat.Text = _lost ? "waiting for the mouse..." : "";
+                _lastBatt = -1;
+                _lastChg = -1;
+                _lastAc = -1;
+                UpdateTray();
+                return;
+            }
+            _lastBatt = s.Battery;
+            _lastLink = s.Link;
+            _lastCharge = s.Charge;
+            _lastChg = s.Charge == Rz2.RzDevice.ChargeCharging ? 1 : s.Charge == Rz2.RzDevice.ChargeOnBattery || s.Charge == Rz2.RzDevice.ChargeFull ? 0 : -1;
+            _lastAc = s.Link == Rz2.RzDevice.LinkWired ? 1 : s.Link == Rz2.RzDevice.LinkWireless ? 0 : -1;
+            UpdateTray();
+            _bat.Text = "Battery " + s.Battery + "%";
+            _charge.Text = s.Battery + "%  " + Rz2.RzDevice.ChargeName(s.Charge) + "  \u2022  " + Rz2.RzDevice.LinkName(s.Link);
+        }
+
+        // The raw battery read for the lab switches (identical to the pre-1.4 body).
+        void RefreshBatteryRaw()
         {
             if (_dev == null)
             {
@@ -1456,13 +1727,22 @@ namespace Rz3
             _lastAc = link == Rz2.RzDevice.LinkWired ? 1 : link == Rz2.RzDevice.LinkWireless ? 0 : -1;
             UpdateTray();
             _bat.Text = pct >= 0 ? ("Battery " + pct + "%") : "Battery n/a";
-            // Same words as the Power tab and the tray: the link and the charge state, so the
-            // three places can never disagree.
             _charge.Text = (pct >= 0 ? pct + "%  " : "") +
                 Rz2.RzDevice.ChargeName(st) + "  \u2022  " + Rz2.RzDevice.LinkName(link);
         }
 
+        int _loadProfilesGen;
+        int _selectGen;    // selection generation: results of superseded async loads are dropped
+
         void LoadProfiles()
+        {
+            if (_lab) { LoadProfilesRaw(); return; }
+            if (_worker == null) return;
+            BeginLoadProfilesAsync();
+        }
+
+        // Lab switches keep the synchronous read (raw _dev).
+        void LoadProfilesRaw()
         {
             if (_dev == null) return;
             _loading = true;
@@ -1512,6 +1792,72 @@ namespace Rz3
             RebuildHostTable();
         }
 
+        // 1.4: the profile list + names are read on the worker; the UI applies the result when it
+        // arrives. A newer request supersedes an older one via the generation counter, so rapid
+        // profile changes never show a stale list.
+        async void BeginLoadProfilesAsync()
+        {
+            int gen = ++_loadProfilesGen;
+            byte[] ids = null;
+            int active = -1;
+            Dictionary<byte, string> names = new Dictionary<byte, string>();
+            DeviceResult r = await RunOnDeviceAsync("load-profiles", delegate(Rz2.IRzDevice dev)
+            {
+                try
+                {
+                    active = dev.ActiveProfile();
+                    byte[] req = new byte[80];
+                    byte[] rep = dev.Transact(0x05, 0x81, req, 80);
+                    if (rep != null && rep[0] == 0x02)
+                    {
+                        List<byte> list = new List<byte>();
+                        for (int i = 9; i < 88; i++) { if (rep[i] == 0) break; list.Add(rep[i]); }
+                        ids = list.ToArray();
+                    }
+                    if (ids != null && ids.Length > 0)
+                    {
+                        foreach (byte id in ids)
+                        {
+                            try { names[id] = dev.GetProfileName(id) ?? ""; } catch { }
+                        }
+                    }
+                }
+                catch (Exception ex) { return DeviceResult.Fail(ex.Message); }
+                return DeviceResult.Success("done");
+            });
+            if (gen != _loadProfilesGen) return;              // superseded by a newer load
+            if (!r.Ok || ids == null || ids.Length == 0)
+            {
+                _profileIds.Clear();
+                _profiles.Items.Clear();
+                _profiles.Items.Add("(no profile)");
+                _status.Text = "No answer from the mouse (asleep or unplugged). Move it - the app picks it up again.";
+                return;
+            }
+            _loading = true;
+            _profileIds.Clear();
+            _profiles.Items.Clear();
+            foreach (byte id in ids) _profileIds.Add(id);
+            if (active > 0 && !_profileIds.Contains((byte)active)) _profileIds.Insert(0, (byte)active);
+            _activeProfileBefore = _activeProfile;
+            _activeProfile = active;
+            foreach (KeyValuePair<byte, string> kv in names) _deviceNames[kv.Key] = kv.Value;
+            bool follow = (_profile == 0) || (_activeProfileBefore == 0) || (_profile == (byte)Math.Max(0, _activeProfileBefore)) || !_profileIds.Contains(_profile);
+            byte keep = follow ? (byte)Math.Max(0, active) : _profile;
+            for (int i = 0; i < _profileIds.Count; i++)
+            {
+                byte id = _profileIds[i];
+                if (id == active) _activeSel = i;
+                _profiles.Items.Add(id + ": " + DisplayName(id) + (id == active ? "   [active]" : ""));
+            }
+            int sel = _profileIds.IndexOf(keep);
+            if (sel < 0) sel = 0;
+            _profiles.SelectedIndex = sel;
+            _loading = false;
+            SelectProfile();
+            RebuildHostTable();
+        }
+
         void SelectProfile()
         {
             if (_loading || _dev == null) return;
@@ -1526,10 +1872,18 @@ namespace Rz3
             if (_profBanner != null) _profBanner.Text = "Stored inside " + tag;
             _status.Text = (_connText.Length > 0 ? _connText + "   |   " : "") + "Editing " + tag;
             if (_currentLbl != null) _currentLbl.Text = "Current profile: " + tag;
-            LoadMappings();
-            LoadProfileSettings();
-            LoadHostPage();
-            RefreshLightingTab();
+            // Each load is guarded on its own: a single device read that fails while the mouse is
+            // asleep used to abort the rest of this method, which left the lighting tabs showing the
+            // previous profile - the "GUI does not follow the profile" report. The tab refresh at
+            // the end must always run. 1.4: in normal mode the loads run on the worker and apply
+            // when they arrive; the generation counter drops results of a superseded selection.
+            int gen = ++_selectGen;
+            LoadMappings(gen);
+            LoadProfileSettings(gen);
+            LoadHostPage(gen);
+            RefreshLightingTab(gen);
+            _battEditing = _profile;
+            try { RefreshBatteryTab(); } catch { }
         }
 
         // Name shown for a profile: device name, else the locally remembered name.
@@ -1542,8 +1896,18 @@ namespace Rz3
             return "(unnamed)";
         }
 
+        // Device-held profile names, cached when the profile list is loaded. Normal mode reads
+        // this instead of hitting the device for every banner/label; lab mode reads directly.
+        readonly Dictionary<byte, string> _deviceNames = new Dictionary<byte, string>();
+
         string DeviceName(byte id)
         {
+            if (!_lab && _worker != null)
+            {
+                string n;
+                if (_deviceNames.TryGetValue(id, out n)) return n;
+                return null;
+            }
             try { return _dev.GetProfileName(id); } catch { return null; }
         }
 
@@ -1611,6 +1975,13 @@ namespace Rz3
         // earlier (e.g. the mouse was asleep) and never overwrites a value that already matches.
         void PushWantedDpi()
         {
+            if (_lab || _worker == null) { PushWantedDpiRaw(); return; }
+            BeginPushWantedDpiAsync();
+        }
+
+        // Lab switches keep the synchronous path (raw _dev).
+        void PushWantedDpiRaw()
+        {
             if (_dev == null) return;
             int v;
             if (!_dpiWanted.TryGetValue(_profile, out v) || v < 100) return;
@@ -1620,37 +1991,100 @@ namespace Rz3
             if (v >= 100) _dpi.Value = Math.Min(35000, v);
         }
 
+        async void BeginPushWantedDpiAsync()
+        {
+            byte prof = _profile;
+            int v;
+            if (!_dpiWanted.TryGetValue(prof, out v) || v < 100) return;
+            int cur = 0;
+            DeviceResult r = await RunOnDeviceAsync("push-wanted-dpi", delegate(Rz2.IRzDevice dev)
+            {
+                try { ushort[] d = dev.GetDpi(prof); if (d != null) cur = d[0]; } catch { }
+                if (cur != v) { try { dev.SetDpi(prof, (ushort)v, (ushort)v); } catch { } }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) return;
+            if (v >= 100) _dpi.Value = Math.Min(35000, v);
+        }
+
         string NamesPath
         {
             get { return Path.Combine(Application.StartupPath, "rz3_names.json"); }
         }
 
-        void LoadProfileSettings()
+        void LoadProfileSettings() { LoadProfileSettings(++_selectGen); }
+
+        void LoadProfileSettings(int gen)
+        {
+            if (_lab) { LoadProfileSettingsRaw(); return; }
+            if (_worker == null) return;
+            BeginLoadProfileSettingsAsync(gen);
+        }
+
+        // Lab switches keep the synchronous read (raw _dev).
+        void LoadProfileSettingsRaw()
         {
             if (_dev == null) return;
             int act = -1;
             try { act = _dev.ActiveProfile(); } catch { }
             _dpiLabel.Text = act == _profile ? "DPI" : "DPI (profile " + _profile + ", not active)";
-            try
+            ushort[] dpi = null;
+            int poll = 0;
+            bool hs = false;
+            byte rawId = 0;
+            int dbg = -1;
+            try { dpi = _dev.GetDpi(_profile); } catch { }
+            try { poll = _dev.GetPollRateEx(_profile, out hs); hs = hs || _dev.HighSpeedPollSupported(_profile); } catch { }
+            try { rawId = _dev.GetPollIdRaw(_profile); } catch { }
+            try { dbg = _dev.GetDebounce(); } catch { }
+            byte[] clutchRec = ReadClutchRecord();
+            ApplyProfileSettingsUi(_profile, dpi, poll, hs, rawId, dbg, clutchRec);
+        }
+
+        async void BeginLoadProfileSettingsAsync(int gen)
+        {
+            byte prof = _profile;
+            ushort[] dpi = null;
+            int poll = 0;
+            bool hs = false;
+            byte rawId = 0;
+            int dbg = -1;
+            byte[] clutchRec = null;
+            DeviceResult r = await RunOnDeviceAsync("load-profile-settings", delegate(Rz2.IRzDevice dev)
             {
-                ushort[] d = _dev.GetDpi(_profile);
-                if (d != null) _dpi.Value = Math.Max(100, Math.Min(35000, (int)d[0]));
-            }
-            catch { }
-            try
-            {
-                bool hs;
-                int p = _dev.GetPollRateEx(_profile, out hs);
-                _hsPollSupported = hs || _dev.HighSpeedPollSupported(_profile);
-                FillPollList();
-                int ix = p > 0 ? _poll.Items.IndexOf(p.ToString()) : -1;
-                if (ix >= 0) _poll.SelectedIndex = ix;
-                else if (p > 0) { _poll.Items.Add(p.ToString()); _poll.SelectedIndex = _poll.Items.Count - 1; }
-            }
-            catch { }
-            RefreshPollLabel();
-            try { int dbg = _dev.GetDebounce(); if (dbg > 0) _debounce.Value = Math.Min(30, Math.Max(1, dbg)); } catch { }
-            RefreshClutchField();
+                try
+                {
+                    dpi = dev.GetDpi(prof);
+                    poll = dev.GetPollRateEx(prof, out hs);
+                    try { hs = hs || dev.HighSpeedPollSupported(prof); } catch { }
+                    try { rawId = dev.GetPollIdRaw(prof); } catch { }
+                    try { dbg = dev.GetDebounce(); } catch { }
+                    clutchRec = ReadClutchRecordCore(dev, prof, _mode);
+                }
+                catch (Exception ex) { return DeviceResult.Fail(ex.Message); }
+                return DeviceResult.Success("done");
+            });
+            if (gen != _selectGen) return;
+            if (!r.Ok) return;
+            ApplyProfileSettingsUi(prof, dpi, poll, hs, rawId, dbg, clutchRec);
+        }
+
+        void ApplyProfileSettingsUi(byte prof, ushort[] dpi, int poll, bool hs, byte rawId, int dbg, byte[] clutchRec)
+        {
+            // 1.4: a landing refresh must not snap the controls the user is mid-edit in.
+            if ((_dpi != null && _dpi.Focused) || (_poll != null && _poll.Focused) ||
+                (_debounce != null && _debounce.Focused)) return;
+            int act = CurrentActiveProfile();
+            _dpiLabel.Text = act == prof ? "DPI" : "DPI (profile " + prof + ", not active)";
+            if (dpi != null) _dpi.Value = Math.Max(100, Math.Min(35000, (int)dpi[0]));
+            _hsPollSupported = hs;
+            FillPollList();
+            int ix = poll > 0 ? _poll.Items.IndexOf(poll.ToString()) : -1;
+            if (ix >= 0) _poll.SelectedIndex = ix;
+            else if (poll > 0) { _poll.Items.Add(poll.ToString()); _poll.SelectedIndex = _poll.Items.Count - 1; }
+            RefreshPollLabelUi(rawId);
+            if (dbg > 0) _debounce.Value = Math.Min(30, Math.Max(1, dbg));
+            RefreshClutchFieldUi(prof, _mode, clutchRec);
         }
 
         // Index of the clutch row in the mapping table (7 on this device; looked up, not assumed).
@@ -1664,13 +2098,15 @@ namespace Rz3
         // believed after a retry: a short page must not be mistaken for "no clutch assignment".
         // Returns null when the device never answered, an empty array when the row really is
         // absent from a complete table, otherwise the raw record ([outType, data...]).
-        byte[] ReadClutchRecord()
+        // Reads the clutch mapping record of one profile and layer, thread-agnostic.
+        byte[] ReadClutchRecordCore(Rz2.IRzDevice dev, byte profile, byte mode)
         {
+            if (dev == null) return null;
             int ci = ClutchIndex;
-            if (_dev == null || ci < 0) return null;
+            if (ci < 0) return null;
             for (int attempt = 0; attempt < 3; attempt++)
             {
-                List<KeyValuePair<byte, byte[]>> recs = _dev.ReadMappings(_profile, _mode);
+                List<KeyValuePair<byte, byte[]>> recs = dev.ReadMappings(profile, mode);
                 if (recs != null)
                 {
                     foreach (KeyValuePair<byte, byte[]> kv in recs)
@@ -1682,14 +2118,25 @@ namespace Rz3
             return null;
         }
 
+        byte[] ReadClutchRecord()
+        {
+            return ReadClutchRecordCore(_dev, _profile, _mode);
+        }
+
         // Keeps the Clutch DPI field honest: it shows the value stored in the clutch record of
         // the selected profile and layer, and says so in words next to the number.
         void RefreshClutchField()
         {
             if (_clutchState == null) return;
             if (_dev == null || _clutchDpi == null) { _clutchState.Text = ""; return; }
-            string where = "profile " + _profile + ", " + (_mode == 1 ? "Hypershift" : "normal") + " layer";
-            byte[] rec = ReadClutchRecord();
+            RefreshClutchFieldUi(_profile, _mode, ReadClutchRecord());
+        }
+
+        void RefreshClutchFieldUi(byte prof, byte mode, byte[] rec)
+        {
+            if (_clutchState == null) return;
+            if (_clutchDpi == null) { _clutchState.Text = ""; return; }
+            string where = "profile " + prof + ", " + (mode == 1 ? "Hypershift" : "normal") + " layer";
             if (rec == null) { _clutchState.Text = where + ": no answer from the mouse"; return; }
             if (rec.Length == 0) { _clutchDpi.Enabled = false; _clutchState.Text = where + ": no clutch record"; return; }
             if (rec[0] != OutTypes.Sensitivity)
@@ -1719,33 +2166,28 @@ namespace Rz3
         const int ClutchUnconfirmed = -1;
         const int ClutchNotDpi = -2;
 
-        int ApplyClutchDpi()
+        // The clutch write itself, thread-agnostic: pins the record to the target DPI when it is
+        // needed, writes it with the echo check and proves it by reading back. Returns the stored
+        // DPI, ClutchNotDpi when the button is not a DPI action, ClutchUnconfirmed when the write
+        // could not be proven, 0 when there was nothing to do.
+        int ApplyClutchDpiCore(Rz2.IRzDevice dev, byte profile, byte mode, ushort v, byte[] rec, bool rowDirty)
         {
-            int ci = ClutchIndex;
-            if (_dev == null || ci < 0) return ClutchUnconfirmed;
-            byte[] rec = ReadClutchRecord();
-            if (rec == null) return ClutchUnconfirmed;
+            if (dev == null || rec == null) return ClutchUnconfirmed;
             if (rec.Length == 0 || rec[0] != OutTypes.Sensitivity) return ClutchNotDpi;
-
-            ushort v = (ushort)_clutchDpi.Value;
             bool explicitStored = rec.Length >= 6;
             int stored = explicitStored ? ((rec[2] << 8) | rec[3]) : -1;
-            // Nothing to do when the device already holds the number on screen. A clutch record
-            // without an explicit value ("06 05", the firmware's own default) is only pinned to a
-            // number when the user actually edits the field - Apply must not rewrite rows that
-            // were never touched.
-            if (explicitStored && stored == v) { _dirty[ci] = false; return v; }
-            if (!explicitStored && !_dirty[ci]) return 0;
+            if (explicitStored && stored == v) return v;      // already holds the number on screen
+            if (!explicitStored && !rowDirty) return 0;      // firmware default, never touched
 
-            MapEntry m = _map[ci];
+            MapEntry m = new MapEntry("clutch", MapTable.InputIds[ClutchIndex], "Clutch");
             m.OutType = OutTypes.Sensitivity;
             m.Data = new byte[] { 0x05, (byte)(v >> 8), (byte)v, (byte)(v >> 8), (byte)v };
-            m.Mode = _mode;
-            byte[] args = m.Args(_profile);
+            m.Mode = mode;
+            byte[] args = m.Args(profile);
             bool done = false;
             for (int t = 0; t < 3 && !done; t++)
             {
-                byte[] r = Tx(0x02, 0x0C, args, (byte)args.Length);
+                byte[] r = dev.Transact(0x02, 0x0C, args, (byte)args.Length);
                 if (r != null && r[0] == 0x02)
                 {
                     done = true;
@@ -1755,13 +2197,32 @@ namespace Rz3
                 if (!done) Thread.Sleep(80);
             }
             if (!done) return ClutchUnconfirmed;
-
             Thread.Sleep(60);
-            byte[] back = ReadClutchRecord();
+            byte[] back = ReadClutchRecordCore(dev, profile, mode);
             if (back == null || back.Length < 6 || back[0] != OutTypes.Sensitivity) return ClutchUnconfirmed;
             if (((back[2] << 8) | back[3]) != v) return ClutchUnconfirmed;
-            _dirty[ci] = false;
             return v;
+        }
+
+        // Lab (sync) path: the core plus the UI bookkeeping the old code did inline.
+        int ApplyClutchDpi()
+        {
+            int ci = ClutchIndex;
+            if (_dev == null || ci < 0) return ClutchUnconfirmed;
+            byte[] rec = ReadClutchRecord();
+            int r = ApplyClutchDpiCore(_dev, _profile, _mode, (ushort)_clutchDpi.Value, rec, _dirty[ci]);
+            if (r > 0)
+            {
+                _dirty[ci] = false;
+                MapEntry row = ci < _map.Count ? _map[ci] : null;
+                if (row != null)
+                {
+                    row.OutType = OutTypes.Sensitivity;
+                    row.Data = new byte[] { 0x05, (byte)(r >> 8), (byte)r, (byte)(r >> 8), (byte)r };
+                    row.Mode = _mode;
+                }
+            }
+            return r;
         }
 
         // Rates the firmware in *this* device exposes: the standard enum always, the high-speed
@@ -1788,6 +2249,12 @@ namespace Rz3
             if (_dev == null) { _pollIdLbl.Text = ""; return; }
             byte raw = 0;
             try { raw = _dev.GetPollIdRaw(_profile); } catch { }
+            RefreshPollLabelUi(raw);
+        }
+
+        void RefreshPollLabelUi(byte raw)
+        {
+            if (_pollIdLbl == null) return;
             int want = 0;
             int.TryParse(_poll.SelectedItem as string, out want);
             _pollIdLbl.Text = "id " + raw + (_hsPollSupported ? " (high-speed table)" : " (standard table)") +
@@ -1797,46 +2264,112 @@ namespace Rz3
 
         void LoadDeviceState()
         {
+            if (_lab) { LoadDeviceStateRaw(); return; }
+            if (_worker == null) return;
+            BeginLoadDeviceStateAsync();
+        }
+
+        // Lab switches keep the synchronous read (raw _dev).
+        void LoadDeviceStateRaw()
+        {
             if (_dev == null) return;
-            try { int m = _dev.GetScrollMode3(); if (m >= 0 && m <= 2) _scrollMode.SelectedIndex = m; } catch { }
-            try { _scrollAccel.Checked = _dev.GetScrollAccel(); } catch { }
-            try { int l = _dev.GetScrollAccelLevel(); if (l >= 0 && l <= 4) _accelLevel.Value = l; } catch { }
-            try { int t = _dev.GetSmartReelThreshold(); if (t >= 0 && t <= 4) _smartReel.Value = t; } catch { }
-            try { _smartReelOn.Checked = _dev.GetSmartReel(); } catch { }
-            try { _smartReelOn.Checked = _dev.GetSmartReel(); } catch { }
+            int mode = -1;
+            int accelI = -1;   // -1 unknown, 0 off, 1 on
+            int lvl = -1, thr = -1, srI = -1;
+            try { mode = _dev.GetScrollMode3(); } catch { }
+            try { accelI = _dev.GetScrollAccel() ? 1 : 0; } catch { }
+            try { lvl = _dev.GetScrollAccelLevel(); } catch { }
+            try { thr = _dev.GetSmartReelThreshold(); } catch { }
+            try { srI = _dev.GetSmartReel() ? 1 : 0; } catch { }
+            ApplyDeviceStateUi(mode, accelI, lvl, thr, srI);
+        }
+
+        async void BeginLoadDeviceStateAsync()
+        {
+            int mode = -1;
+            int accelI = -1;
+            int lvl = -1, thr = -1, srI = -1;
+            DeviceResult r = await RunOnDeviceAsync("load-device-state", delegate(Rz2.IRzDevice dev)
+            {
+                try { mode = dev.GetScrollMode3(); } catch { }
+                try { accelI = dev.GetScrollAccel() ? 1 : 0; } catch { }
+                try { lvl = dev.GetScrollAccelLevel(); } catch { }
+                try { thr = dev.GetSmartReelThreshold(); } catch { }
+                try { srI = dev.GetSmartReel() ? 1 : 0; } catch { }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) return;
+            ApplyDeviceStateUi(mode, accelI, lvl, thr, srI);
+        }
+
+        void ApplyDeviceStateUi(int mode, int accelI, int lvl, int thr, int srI)
+        {
+            if (mode >= 0 && mode <= 2) _scrollMode.SelectedIndex = mode;
+            if (accelI >= 0) _scrollAccel.Checked = accelI == 1;
+            if (lvl >= 0 && lvl <= 4) _accelLevel.Value = lvl;
+            if (thr >= 0 && thr <= 4) _smartReel.Value = thr;
+            if (srI >= 0) _smartReelOn.Checked = srI == 1;
             UpdateScrollUi();
         }
 
-        void LoadMappings()
+        void LoadMappings() { LoadMappings(++_selectGen); }
+
+        void LoadMappings(int gen)
+        {
+            if (_lab) { LoadMappingsRaw(); return; }
+            if (_worker == null) return;
+            BeginLoadMappingsAsync(gen);
+        }
+
+        // Lab switches keep the synchronous read (raw _dev).
+        void LoadMappingsRaw()
         {
             if (_dev == null) return;
+            List<KeyValuePair<byte, byte[]>> recs = null;
+            try { recs = _dev.ReadMappings(_profile, _mode); } catch { }
+            ApplyMappingsUi(_profile, recs);
+        }
+
+        async void BeginLoadMappingsAsync(int gen)
+        {
+            byte prof = _profile;
+            byte mode = _mode;
+            List<KeyValuePair<byte, byte[]>> recs = null;
+            DeviceResult r = await RunOnDeviceAsync("load-mappings", delegate(Rz2.IRzDevice dev)
+            {
+                recs = dev.ReadMappings(prof, mode);
+                return DeviceResult.Success("done");
+            });
+            if (gen != _selectGen) return;
+            if (!r.Ok) return;
+            ApplyMappingsUi(prof, recs);
+        }
+
+        void ApplyMappingsUi(byte prof, List<KeyValuePair<byte, byte[]>> recs)
+        {
             for (int i = 0; i < _map.Count; i++)
             {
+                if (_dirty[i]) continue;   // keep rows the user is editing
                 _map[i].OutType = 0;
                 _map[i].Mode = _mode;
                 _map[i].Data = new byte[0];
                 _dirty[i] = false;
             }
-            try
+            _mapReadOk = recs != null && recs.Count >= MapTable.InputIds.Length - 1;
+            if (recs != null)
             {
-                List<KeyValuePair<byte, byte[]>> recs = _dev.ReadMappings(_profile, _mode);
-                _mapReadOk = recs != null && recs.Count >= MapTable.InputIds.Length - 1;
-                if (recs != null)
+                foreach (KeyValuePair<byte, byte[]> kv in recs)
                 {
-                    foreach (KeyValuePair<byte, byte[]> kv in recs)
-                    {
-                        int ix = Array.IndexOf(MapTable.InputIds, kv.Key);
-                        if (ix < 0) continue;
-                        byte[] d = kv.Value;
-                        _map[ix].OutType = d[0];
-                        _map[ix].Data = new byte[d.Length - 1];
-                        Array.Copy(d, 1, _map[ix].Data, 0, d.Length - 1);
-                    }
+                    int ix = Array.IndexOf(MapTable.InputIds, kv.Key);
+                    if (ix < 0) continue;
+                    byte[] d = kv.Value;
+                    _map[ix].OutType = d[0];
+                    _map[ix].Data = new byte[d.Length - 1];
+                    Array.Copy(d, 1, _map[ix].Data, 0, d.Length - 1);
                 }
             }
-            catch { _mapReadOk = false; }
-            if (!_mapReadOk && _status != null && _dev != null)
-                _status.Text = "Mapping read was incomplete (" + _profile + "): rows may look disabled. " +
+            if (!_mapReadOk && _status != null)
+                _status.Text = "Mapping read was incomplete (" + prof + "): rows may look disabled. " +
                                "Move the mouse and press Reconnect before writing.";
             ApplyToUi();
         }
@@ -1846,6 +2379,9 @@ namespace Rz3
             _loading = true;
             for (int i = 0; i < _map.Count; i++)
             {
+                // 1.4: a refresh never repaints a row the user is editing; the pending selection
+                // stays until Apply. (This is what made edits "jump back" while loads landed.)
+                if (_dirty[i]) continue;
                 MapEntry m = _map[i];
                 int ti = Array.IndexOf(OutTypes.Values, m.OutType);
                 if (ti < 0) ti = 0;
@@ -1956,24 +2492,37 @@ namespace Rz3
             _tempSwitch = false;
         }
 
-        void ActivateProfile()
+        async void ActivateProfile()
         {
             if (_dev == null) return;
-            try
+            byte prof = _profile;
+            DeviceResult r = await RunOnDeviceAsync("activate-profile", delegate(Rz2.IRzDevice dev)
             {
-                if (!_dev.SetActiveProfile(_profile)) { MessageBox.Show("Activation refused."); return; }
-                LoadProfiles();
-                PushWantedDpi();
-                MessageBox.Show("Profile " + _profile + " is now active.");
+                return dev.SetActiveProfile(prof) ? DeviceResult.Success("done") : DeviceResult.Fail("activation refused");
+            });
+            if (!r.Ok) { MessageBox.Show(r.Message == "activation refused" ? "Activation refused." : "Error: " + r.Message); return; }
+            // The active profile is known (we just set it): refresh the [active] markers now
+            // instead of waiting for the next device poll.
+            _activeProfile = prof;
+            _loading = true;
+            for (int i = 0; i < _profileIds.Count && i < _profiles.Items.Count; i++)
+            {
+                byte pid = _profileIds[i];
+                _profiles.Items[i] = pid + ": " + DisplayName(pid) + (pid == prof ? "   [active]" : "");
             }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
+            _loading = false;
+            SelectProfile();
+            LoadProfiles();
+            PushWantedDpi();
+            MessageBox.Show("Profile " + prof + " is now active.");
         }
 
         // Fresh id list straight from the device (the cached list can be stale after sleep).
-        List<byte> FreshIds()
+        List<byte> FreshIdsCore(Rz2.IRzDevice dev)
         {
             List<byte> ids = new List<byte>();
-            byte[] r = Tx(0x05, 0x81, new byte[80], 80);
+            if (dev == null) return ids;
+            byte[] r = dev.Transact(0x05, 0x81, new byte[80], 80);
             if (r == null || r[0] != 0x02) return ids;
             for (int i = 9; i < 88; i++)
             {
@@ -1982,6 +2531,11 @@ namespace Rz3
                 ids.Add(id);
             }
             return ids;
+        }
+
+        List<byte> FreshIds()
+        {
+            return FreshIdsCore(_dev);
         }
 
         int FreshCount()
@@ -1996,81 +2550,104 @@ namespace Rz3
             while (ids.Contains(id)) id++;
             return id;
         }
-        void NewProfile()
+        async void NewProfile()
         {
             if (_dev == null) return;
-            int max = 5;
-            try { int m = _dev.MaxProfiles(); if (m > 0) max = m; } catch { }
-            List<byte> ids = FreshIds();
-            if (ids.Count == 0)
+            int max = 0;
+            byte id = 0;
+            string status = "";
+            DeviceResult r = await RunOnDeviceAsync("new-profile", delegate(Rz2.IRzDevice dev)
+            {
+                max = 5;
+                try { int m = dev.MaxProfiles(); if (m > 0) max = m; } catch { }
+                List<byte> ids = FreshIdsCore(dev);
+                if (ids.Count == 0) { status = "no-list"; return DeviceResult.Success("done"); }
+                if (ids.Count >= max) { status = "full"; return DeviceResult.Success("done"); }
+                id = FreeIdIn(ids);
+                if (!dev.CreateProfile(id)) { status = "create-failed"; return DeviceResult.Success("done"); }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            if (status == "no-list")
             {
                 MessageBox.Show("The mouse did not report its profile list (asleep or held by Synapse). " +
                     "Move the mouse and try again - creating a profile now would fall back to id 1 and overwrite it.");
                 return;
             }
-            if (ids.Count >= max) { MessageBox.Show("All " + max + " profile slots are in use."); return; }
-            byte id = FreeIdIn(ids);
-            try
-            {
-                if (!_dev.CreateProfile(id)) { MessageBox.Show("Could not create profile " + id + "."); return; }
-                LoadProfiles();
-                int ix = _profileIds.IndexOf(id);
-                if (ix >= 0) _profiles.SelectedIndex = ix;
-            }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
+            if (status == "full") { MessageBox.Show("All " + max + " profile slots are in use."); return; }
+            if (status == "create-failed") { MessageBox.Show("Could not create profile " + id + "."); return; }
+            // Instant visual feedback: append the row and select it now; LoadProfiles re-reads the
+            // device for names/order in the background.
+            _loading = true;
+            if (!_profileIds.Contains(id)) { _profileIds.Add(id); _profiles.Items.Add(id + ": " + DisplayName(id)); }
+            int ix = _profileIds.IndexOf(id);
+            if (ix >= 0) _profiles.SelectedIndex = ix;
+            _loading = false;
+            if (ix >= 0) SelectProfile();
+            LoadProfiles();
         }
 
-        void CloneProfile()
+        async void CloneProfile()
         {
             if (_dev == null) return;
-            int max = 5;
-            try { int m = _dev.MaxProfiles(); if (m > 0) max = m; } catch { }
-            List<byte> fids = FreshIds();
-            if (fids.Count == 0)
+            byte src = _profile;
+            // A stale cached id must not be reused for the new profile (captured on the UI thread).
+            List<byte> avoid = new List<byte>(_profileIds);
+            int max = 0;
+            byte id = 0;
+            int fail = 0;
+            string status = "";
+            DeviceResult r = await RunOnDeviceAsync("clone-profile", delegate(Rz2.IRzDevice dev)
+            {
+                max = 5;
+                try { int m = dev.MaxProfiles(); if (m > 0) max = m; } catch { }
+                List<byte> fids = FreshIdsCore(dev);
+                if (fids.Count == 0) { status = "no-list"; return DeviceResult.Success("done"); }
+                if (fids.Count >= max) { status = "full"; return DeviceResult.Success("done"); }
+                List<KeyValuePair<byte, byte[]>> m0 = dev.ReadMappings(src, 0);
+                List<KeyValuePair<byte, byte[]>> m1 = dev.ReadMappings(src, 1);
+                if (m0 == null || m1 == null) { status = "no-read"; return DeviceResult.Success("done"); }
+                ushort[] dpi = dev.GetDpi(src);
+                int poll = dev.GetPollRate(src);
+                string name = dev.GetProfileName(src) ?? "";
+                id = FreeIdIn(fids);
+                while (avoid.Contains(id)) id++;
+                if (!dev.CreateProfile(id)) { status = "create-failed"; return DeviceResult.Success("done"); }
+                int ok0 = WriteRecordsCore(dev, id, 0, m0);
+                int ok1 = WriteRecordsCore(dev, id, 1, m1);
+                if (ok0 < m0.Count) fail++;
+                if (ok1 < m1.Count) fail++;
+                if (dpi != null && dpi.Length >= 2) { try { dev.SetDpi(id, dpi[0], dpi[1]); } catch { } }
+                if (poll > 0) { try { dev.SetPollRate(id, (ushort)poll); } catch { } }
+                try { dev.SetProfileName(id, name + " copy", null); } catch { }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            if (status == "no-list")
             {
                 MessageBox.Show("The mouse did not report its profile list (asleep or held by Synapse). " +
                     "Move the mouse and try again - cloning now would fall back to id 1 and overwrite it.");
                 return;
             }
-            if (fids.Count >= max) { MessageBox.Show("All " + max + " profile slots are in use."); return; }
-            byte src = _profile;
-            List<KeyValuePair<byte, byte[]>> m0 = null, m1 = null;
-            ushort[] dpi = null;
-            int poll = 0;
-            string name = "";
-            try
-            {
-                m0 = _dev.ReadMappings(src, 0);
-                m1 = _dev.ReadMappings(src, 1);
-                dpi = _dev.GetDpi(src);
-                poll = _dev.GetPollRate(src);
-                name = _dev.GetProfileName(src);
-            }
-            catch { }
-            if (m0 == null || m1 == null) { MessageBox.Show("Could not read the source profile."); return; }
-
-            byte id = FreeIdIn(fids);
-            while (_profileIds.Contains(id)) id++;
-            try
-            {
-                if (!_dev.CreateProfile(id)) { MessageBox.Show("Could not create profile " + id + "."); return; }
-            }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); return; }
-
-            int fail = 0;
-            if (WriteRecords(id, 0, m0) < m0.Count) fail++;
-            if (WriteRecords(id, 1, m1) < m1.Count) fail++;
-            if (dpi != null && dpi.Length >= 2) { try { _dev.SetDpi(id, dpi[0], dpi[1]); } catch { } }
-            if (poll > 0) { try { _dev.SetPollRate(id, (ushort)poll); } catch { } }
+            if (status == "full") { MessageBox.Show("All " + max + " profile slots are in use."); return; }
+            if (status == "no-read") { MessageBox.Show("Could not read the source profile."); return; }
+            if (status == "create-failed") { MessageBox.Show("Could not create profile " + id + "."); return; }
             int wantedDpi;
             if (_dpiWanted.TryGetValue(src, out wantedDpi)) { _dpiWanted[id] = wantedDpi; SaveDpiWanted(); }
-            try { _dev.SetProfileName(id, (name ?? "") + " copy", null); } catch { }
+            // Instant visual feedback: append the row and select it now; LoadProfiles re-reads the
+            // device for names/order in the background.
+            _loading = true;
+            if (!_profileIds.Contains(id)) { _profileIds.Add(id); _profiles.Items.Add(id + ": " + DisplayName(id)); }
+            int cix = _profileIds.IndexOf(id);
+            if (cix >= 0) _profiles.SelectedIndex = cix;
+            _loading = false;
+            if (cix >= 0) SelectProfile();
             LoadProfiles();
-            _profiles.SelectedIndex = _profileIds.IndexOf(id);
             MessageBox.Show("Cloned into profile " + id + (fail > 0 ? " (some records failed)." : "."));
         }
 
-        int WriteRecords(byte profileId, byte mode, List<KeyValuePair<byte, byte[]>> recs)
+        // Thread-agnostic record writer (the clone runs it on the worker).
+        int WriteRecordsCore(Rz2.IRzDevice dev, byte profileId, byte mode, List<KeyValuePair<byte, byte[]>> recs)
         {
             int ok = 0;
             foreach (KeyValuePair<byte, byte[]> kv in recs)
@@ -2087,7 +2664,7 @@ namespace Rz3
                     args[0] = profileId; args[1] = kv.Key; args[2] = mode; args[3] = type; args[4] = (byte)data.Length;
                     Array.Copy(data, 0, args, 5, data.Length);
                 }
-                byte[] r = Tx(0x02, 0x0C, args, (byte)args.Length);
+                byte[] r = dev.Transact(0x02, 0x0C, args, (byte)args.Length);
                 if (r != null && r[0] == 0x02) ok++;
                 Thread.Sleep(35);
             }
@@ -2119,28 +2696,78 @@ namespace Rz3
             return storedOnDevice ? "device" : (want.Length > 0 ? "local" : "none");
         }
 
-        void RenameProfile()
+        async void RenameProfile()
         {
             if (_dev == null) return;
-            string res = RenameCore(_profile, (_nameBox.Text ?? "").Trim());
-            if (res == "local")
+            byte id = _profile;
+            string want = (_nameBox.Text ?? "").Trim();
+            string stored = "";
+            DeviceResult r = await RunOnDeviceAsync("rename-profile", delegate(Rz2.IRzDevice dev)
+            {
+                try
+                {
+                    byte[] guid = null;
+                    try { guid = dev.GetProfileGuid(id); } catch { }
+                    if (dev.SetProfileName(id, want, guid))
+                    {
+                        string back = null;
+                        try { back = dev.GetProfileName(id); } catch { }
+                        if (back == want) stored = "device";
+                    }
+                }
+                catch { }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            // The mouse only keeps names in areas Synapse allocated; remember the rest locally.
+            if (stored == "device") _localNames.Remove(id);
+            else if (want.Length > 0) _localNames[id] = want;
+            SaveLocalNames();
+            // Instant visual feedback: the combo row, name box and banners use the cached names.
+            int rix = _profileIds.IndexOf(id);
+            if (rix >= 0)
+            {
+                _loading = true;
+                _profiles.Items[rix] = id + ": " + DisplayName(id) + (id == CurrentActiveProfile() ? "   [active]" : "");
+                _loading = false;
+                SelectProfile();
+            }
+            LoadProfiles();
+            if (stored != "device" && want.Length > 0)
                 MessageBox.Show("The mouse does not keep a name for this profile, so the name is remembered " +
                     "on this PC only (shown with \"(local)\").");
         }
 
-        void DeleteProfile()
+        async void DeleteProfile()
         {
             if (_dev == null) return;
             if (_profileIds.Count <= 1) { MessageBox.Show("At least one profile must stay."); return; }
             if (MessageBox.Show("Delete profile " + _profile + "?", "Confirm", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
-            try
+            byte prof = _profile;
+            DeviceResult r = await RunOnDeviceAsync("delete-profile", delegate(Rz2.IRzDevice dev)
             {
-                if (!_dev.DeleteProfile(_profile)) { MessageBox.Show("Delete refused."); return; }
-                _localNames.Remove(_profile); SaveLocalNames();
-                _dpiWanted.Remove(_profile); SaveDpiWanted();
-                LoadProfiles();
+                return dev.DeleteProfile(prof) ? DeviceResult.Success("done") : DeviceResult.Fail("delete refused");
+            });
+            if (!r.Ok) { MessageBox.Show(r.Message == "delete refused" ? "Delete refused." : "Error: " + r.Message); return; }
+            _localNames.Remove(prof); SaveLocalNames();
+            _dpiWanted.Remove(prof); SaveDpiWanted();
+            // Instant visual feedback: drop the row and move the selection to a neighbour now;
+            // LoadProfiles re-reads the device in the background.
+            _loading = true;
+            int dix = _profileIds.IndexOf(prof);
+            if (dix >= 0)
+            {
+                _profileIds.RemoveAt(dix);
+                _profiles.Items.RemoveAt(dix);
             }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
+            if (_profiles.Items.Count > 0)
+            {
+                int nsel = Math.Max(0, Math.Min(dix, _profiles.Items.Count - 1));
+                _profiles.SelectedIndex = nsel;
+            }
+            _loading = false;
+            SelectProfile();
+            LoadProfiles();
         }
 
         void ResetDefaults()
@@ -2280,30 +2907,50 @@ namespace Rz3
         }
 
         // ---------------- settings ----------------
-        // Writes "cycle profiles" into the bottom profile button for both layers.
-        void AssignProfileCycle()
+        // Writes NEXT PROFILE into the bottom profile button of EVERY profile on the device (both
+        // layers). Each profile's button points at the next one, so the chain wraps across the
+        // whole set instead of stalling. Writing only the selected profile - or leaving the button
+        // on "cycle" (05), which this firmware runs as first<->last - is what made the cycle get
+        // stuck between two profiles.
+        async void AssignProfileCycle()
         {
             if (_dev == null) { MessageBox.Show("Device not connected."); return; }
-            // Cycle UP (functionId 7, data 05) wraps forward through the profiles; verified working.
             int ok = 0;
-            for (int mode = 0; mode < 2; mode++)
+            int total = 0;
+            int count = 0;
+            DeviceResult r = await RunOnDeviceAsync("assign-profile-next", delegate(Rz2.IRzDevice dev)
             {
-                byte[] args = new byte[] { _profile, 0x0E, (byte)mode, 0x07, 0x01, 0x05 };
-                byte[] r = Tx(0x02, 0x0C, args, (byte)args.Length);
-                if (r != null && r[0] == 0x02) ok++;
-                Thread.Sleep(60);
-            }
+                List<byte> ids = FreshIdsCore(dev);
+                if (ids == null || ids.Count == 0)
+                    return DeviceResult.Fail("The profile list could not be read - move the mouse and try again.");
+                count = ids.Count;
+                foreach (byte pid in ids)
+                {
+                    for (int mode = 0; mode < 2; mode++)
+                    {
+                        total++;
+                        // record: [profile, input 0x0E, layer, type 0x07 (Profile), len 1, data 0x04 (Next)]
+                        byte[] args = new byte[] { pid, 0x0E, (byte)mode, 0x07, 0x01, 0x04 };
+                        byte[] resp = dev.Transact(0x02, 0x0C, args, (byte)args.Length);
+                        if (resp != null && resp[0] == 0x02) ok++;
+                        Thread.Sleep(60);
+                    }
+                }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
             LoadMappings();
-            MessageBox.Show(ok == 2
-                ? "Both layers set to cycle up. The bottom profile button wraps from the last profile back to the first."
-                : ok + "/2 write(s) accepted - check the profile button, or assign Next instead.");
+            MessageBox.Show(ok == total
+                ? "Done: in all " + count + " profile(s) the bottom button now sends NEXT PROFILE (both layers) - the chain wraps around."
+                : ok + "/" + total + " write(s) accepted - check the profile button.");
         }
 
         void ApplyProfileSettings() { ApplyProfileSettings(false); }
 
         string _lastApply;
 
-        void ApplyProfileSettings(bool quiet)
+        // Lab (sync) path: the pre-1.4 body, with the clutch write through the shared core.
+        void ApplyProfileSettingsRaw(bool quiet)
         {
             if (_dev == null) { if (!quiet) MessageBox.Show("Device not connected."); return; }
             // DPI and polling are addressed by profile id now, so the active profile is not touched.
@@ -2324,7 +2971,6 @@ namespace Rz3
                     if (back != null && back.Length >= 2 && back[0] == v) verified = back[0];
                     else Thread.Sleep(120);
                 }
-                if (verified > 0) { _dpiWanted[_profile] = verified; SaveDpiWanted(); }
                 if (int.TryParse(_poll.SelectedItem as string, out hz))
                 {
                     bool wrote = _dev.SetPollRate(_profile, (ushort)hz);
@@ -2334,12 +2980,16 @@ namespace Rz3
                     if (!wrote) pollBack = _dev.GetPollRateEx(_profile, out hsBack);
                 }
                 _dev.SetDebounce((byte)_debounce.Value);
-                // The clutch number lives in the clutch button's mapping record, not in the DPI
-                // class, so it needs its own write (and its own read-back proof).
                 clutch = ApplyClutchDpi();
             }
             catch (Exception ex) { if (!quiet) MessageBox.Show("Error: " + ex.Message); return; }
+            FinishProfileSettingsUi(quiet, verified, pollBack, hz, clutch);
+        }
 
+        // UI tail shared by the raw and async paths (UI thread).
+        void FinishProfileSettingsUi(bool quiet, int verified, int pollBack, int hz, int clutch)
+        {
+            if (verified > 0) { _dpiWanted[_profile] = verified; SaveDpiWanted(); }
             // Show what the device really holds for this profile.
             if (verified > 0) _dpi.Value = verified;
             if (pollBack > 0)
@@ -2385,11 +3035,75 @@ namespace Rz3
             if (!quiet) MessageBox.Show(msg);
         }
 
+        async void ApplyProfileSettings(bool quiet)
+        {
+            if (_lab) { ApplyProfileSettingsRaw(quiet); return; }
+            if (_dev == null) { if (!quiet) MessageBox.Show("Device not connected."); return; }
+            ushort v = (ushort)_dpi.Value;
+            string pollText = _poll.SelectedItem as string;
+            byte debounceVal = (byte)_debounce.Value;
+            int ci = ClutchIndex;
+            bool clutchDirty = ci >= 0 && ci < _dirty.Length && _dirty[ci];
+            int verified = -1, pollBack = 0, hz = 0, clutch = 0;
+            DeviceResult r = await RunOnDeviceAsync("apply-profile-settings", delegate(Rz2.IRzDevice dev)
+            {
+                try
+                {
+                    ushort[] cur = dev.GetDpi(_profile);
+                    if (cur != null && cur[0] == v) verified = v;      // nothing to do
+                    for (int attempt = 0; attempt < 3 && verified < 0; attempt++)
+                    {
+                        if (!dev.SetDpi(_profile, v, v)) { Thread.Sleep(120); continue; }
+                        Thread.Sleep(60);
+                        ushort[] back = dev.GetDpi(_profile);
+                        if (back != null && back.Length >= 2 && back[0] == v) verified = back[0];
+                        else Thread.Sleep(120);
+                    }
+                    if (int.TryParse(pollText, out hz))
+                    {
+                        bool wrote = dev.SetPollRate(_profile, (ushort)hz);
+                        Thread.Sleep(60);
+                        bool hsBack;
+                        pollBack = dev.GetPollRateEx(_profile, out hsBack);
+                        if (!wrote) pollBack = dev.GetPollRateEx(_profile, out hsBack);
+                    }
+                    dev.SetDebounce(debounceVal);
+                    clutch = ApplyClutchDpiCore(dev, _profile, _mode, v, ReadClutchRecordCore(dev, _profile, _mode), clutchDirty);
+                }
+                catch (Exception ex) { return DeviceResult.Fail(ex.Message); }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { if (!quiet) MessageBox.Show("Error: " + r.Message); return; }
+            // Clutch bookkeeping that used to happen inline (UI thread).
+            if (clutch > 0 && ci >= 0)
+            {
+                if (ci < _dirty.Length) _dirty[ci] = false;
+                MapEntry row = ci < _map.Count ? _map[ci] : null;
+                if (row != null)
+                {
+                    row.OutType = OutTypes.Sensitivity;
+                    row.Data = new byte[] { 0x05, (byte)(clutch >> 8), (byte)clutch, (byte)(clutch >> 8), (byte)clutch };
+                    row.Mode = _mode;
+                }
+            }
+            FinishProfileSettingsUi(quiet, verified, pollBack, hz, clutch);
+        }
+
         // Scroll mode and smart reel are not alternatives: smart reel is the automatic switch to
         // free spin while scrolling fast, so it only matters on top of Tactile / Micro tactile.
         // Number of buttons (any layer) currently assigned to the scroll-mode toggle.
         // While such an assignment exists the firmware ignores smart reel.
+        int _lastToggleCount;
+
         int CountModeToggle()
+        {
+            if (_lab || _worker == null) return CountModeToggleRaw();
+            BeginCountModeToggleAsync();
+            return _lastToggleCount;
+        }
+
+        // Lab switches keep the synchronous count (raw _dev).
+        int CountModeToggleRaw()
         {
             int n = 0;
             if (_dev == null) return 0;
@@ -2403,23 +3117,53 @@ namespace Rz3
             return n;
         }
 
-        void ClearModeToggle()
+        async void BeginCountModeToggleAsync()
+        {
+            byte prof = _profile;
+            int n = 0;
+            DeviceResult r = await RunOnDeviceAsync("count-mode-toggle", delegate(Rz2.IRzDevice dev)
+            {
+                foreach (byte mode in new byte[] { 0, 1 })
+                {
+                    List<KeyValuePair<byte, byte[]>> recs = dev.ReadMappings(prof, mode);
+                    if (recs == null) continue;
+                    foreach (KeyValuePair<byte, byte[]> kv in recs)
+                        if (kv.Value.Length > 0 && kv.Value[0] == OutTypes.ScrollMode) n++;
+                }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) return;
+            _lastToggleCount = n;
+            if (_clearToggle != null)
+            {
+                _clearToggle.Visible = n > 0;
+                _clearToggle.Text = "Clear " + n + " scroll-mode switch assignment(s)";
+            }
+        }
+
+        async void ClearModeToggle()
         {
             if (_dev == null) return;
+            byte prof = _profile;
             int cleared = 0;
-            foreach (byte mode in new byte[] { 0, 1 })
+            DeviceResult r = await RunOnDeviceAsync("clear-mode-toggle", delegate(Rz2.IRzDevice dev)
             {
-                List<KeyValuePair<byte, byte[]>> recs = _dev.ReadMappings(_profile, mode);
-                if (recs == null) continue;
-                foreach (KeyValuePair<byte, byte[]> kv in recs)
+                foreach (byte mode in new byte[] { 0, 1 })
                 {
-                    if (kv.Value.Length == 0 || kv.Value[0] != OutTypes.ScrollMode) continue;
-                    byte[] args = new byte[] { _profile, kv.Key, mode };
-                    byte[] r = Tx(0x02, 0x0C, args, (byte)args.Length);
-                    if (r != null && r[0] == 0x02) cleared++;
-                    Thread.Sleep(60);
+                    List<KeyValuePair<byte, byte[]>> recs = dev.ReadMappings(prof, mode);
+                    if (recs == null) continue;
+                    foreach (KeyValuePair<byte, byte[]> kv in recs)
+                    {
+                        if (kv.Value.Length == 0 || kv.Value[0] != OutTypes.ScrollMode) continue;
+                        byte[] args = new byte[] { prof, kv.Key, mode };
+                        byte[] resp = dev.Transact(0x02, 0x0C, args, (byte)args.Length);
+                        if (resp != null && resp[0] == 0x02) cleared++;
+                        Thread.Sleep(60);
+                    }
                 }
-            }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
             LoadMappings();
             UpdateScrollUi();
             MessageBox.Show(cleared + " scroll-mode switch assignment(s) cleared. Smart reel works again.");
@@ -2450,42 +3194,51 @@ namespace Rz3
         }
 
 
-        void ApplyScroll()
+        async void ApplyScroll()
         {
             if (_dev == null) { MessageBox.Show("Device not connected."); return; }
             int mode = Math.Max(0, _scrollMode.SelectedIndex);
             bool free = mode == 1;
-            try
+            byte thr = (byte)_smartReel.Value;
+            bool srOn = _smartReelOn.Checked;
+            bool accel = _scrollAccel.Checked;
+            byte accelLevel = (byte)_accelLevel.Value;
+            int modeBack = -1;
+            bool srBack = false;
+            DeviceResult r = await RunOnDeviceAsync("apply-scroll", delegate(Rz2.IRzDevice dev)
             {
-                _dev.SetScrollMode3((byte)mode);
+                dev.SetScrollMode3((byte)mode);
                 if (!free)
                 {
-                    _dev.SetSmartReelThreshold((byte)_smartReel.Value);
-                    _dev.SetSmartReel(_smartReelOn.Checked);
+                    dev.SetSmartReelThreshold(thr);
+                    dev.SetSmartReel(srOn);
                 }
-                _dev.SetScrollAccel(_scrollAccel.Checked);
-                _dev.SetScrollAccelLevel((byte)_accelLevel.Value);
-
-                int modeBack = _dev.GetScrollMode3();
-                bool srBack = _dev.GetSmartReel();
-                MessageBox.Show("Scroll settings written.\n\nRead back: mode " +
-                    (modeBack == 1 ? "Free spin" : modeBack == 2 ? "Micro tactile" : "Tactile") +
-                    ", smart reel " + (srBack ? "on" : "off") + ".");
-            }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
+                dev.SetScrollAccel(accel);
+                dev.SetScrollAccelLevel(accelLevel);
+                modeBack = dev.GetScrollMode3();
+                srBack = dev.GetSmartReel();
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            MessageBox.Show("Scroll settings written.\n\nRead back: mode " +
+                (modeBack == 1 ? "Free spin" : modeBack == 2 ? "Micro tactile" : "Tactile") +
+                ", smart reel " + (srBack ? "on" : "off") + ".");
         }
 
 
-        void ApplyPower()
+        async void ApplyPower()
         {
             if (_dev == null) { MessageBox.Show("Device not connected."); return; }
-            try
+            int low = (int)_lowBat.Value;
+            ushort idle = (ushort)_idle.Value;
+            DeviceResult r = await RunOnDeviceAsync("apply-power", delegate(Rz2.IRzDevice dev)
             {
-                _dev.SetLowBattery((int)_lowBat.Value);
-                _dev.SetIdleTime((ushort)_idle.Value);
-                MessageBox.Show("Power settings written (global).");
-            }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
+                dev.SetLowBattery(low);
+                dev.SetIdleTime(idle);
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            MessageBox.Show("Power settings written (global).");
         }
 
         // =====================================================================================
@@ -2523,6 +3276,7 @@ namespace Rz3
         void SetColour(byte r, byte g, byte b)
         {
             _effectColor = Color.FromArgb(r, g, b);
+            if (!_rgbLoading) _rgbDirty = true;
             if (_colorBtn != null) _colorBtn.BackColor = _effectColor;
         }
 
@@ -2604,23 +3358,34 @@ namespace Rz3
 
         // Keeps the Lighting tab in step with the selected profile: the record it shows is the
         // one stored in that profile, whether or not it is the active one.
-        void RefreshLightingTab()
+        void RefreshLightingTab() { RefreshLightingTab(++_selectGen); }
+
+        void RefreshLightingTab(int gen)
         {
             if (_rgbEditing == null) return;
-            int act = -1;
-            try { if (_dev != null) act = _dev.ActiveProfile(); } catch { }
+            int act = CurrentActiveProfile();
             string name = DisplayName(_profile);
             _rgbEditing.Text = "profile " + _profile + " - " + name +
                 (act == _profile ? "   [active]" : act > 0 ? "   (not active)" : "");
+            _battEditing = _profile;
+            UpdateBatteryNotes();
             if (_rgbBanner != null)
                 _rgbBanner.Text = "Stored inside profile " + _profile + "  -  the mouse keeps one lighting record per profile";
+            if (_lab) { RefreshLightingTabRaw(); return; }
+            if (_worker == null) { _rgbStatus.Text = "No device."; return; }
+            BeginRefreshLightingTabAsync(gen);
+        }
+
+        // Lab switches keep the synchronous read (raw _dev).
+        void RefreshLightingTabRaw()
+        {
+            if (_rgbEditing == null) return;
             if (_dev == null) { _rgbStatus.Text = "No device."; return; }
             byte zoneSel = SelectedZone();
             byte zone = zoneSel == 0 ? (byte)0x01 : zoneSel;
             byte[] rec = _dev.GetEffect(_profile, zone);
             int br = _dev.GetBrightness(_profile, zone);
             if (rec == null) { _rgbStatus.Text = "No answer from the mouse (asleep or busy)."; return; }
-            ApplyRecordToUi(rec, br);
             string mixed = "";
             if (zoneSel == 0)
             {
@@ -2633,6 +3398,45 @@ namespace Rz3
                 }
                 if (diff > 0) mixed = "   (zones differ - All zones writes one setting to all three)";
             }
+            ApplyLightingTabUi(rec, br, zone, mixed);
+        }
+
+        async void BeginRefreshLightingTabAsync(int gen)
+        {
+            byte prof = _profile;
+            byte zoneSel = SelectedZone();
+            byte zone = zoneSel == 0 ? (byte)0x01 : zoneSel;
+            byte[] rec = null;
+            int br = -1;
+            string mixed = "";
+            DeviceResult r = await RunOnDeviceAsync("read-lighting-record", delegate(Rz2.IRzDevice dev)
+            {
+                rec = dev.GetEffect(prof, zone);
+                br = dev.GetBrightness(prof, zone);
+                if (rec != null && zoneSel == 0)
+                {
+                    int diff = 0;
+                    foreach (byte z in LightZones)
+                    {
+                        byte[] r2 = dev.GetEffect(prof, z);
+                        if (r2 != null && !SameRecord(rec, r2)) diff++;
+                    }
+                    if (diff > 0) mixed = "   (zones differ - All zones writes one setting to all three)";
+                }
+                return DeviceResult.Success("done");
+            });
+            if (gen != _selectGen) return;
+            if (!r.Ok) return;
+            // The user has pending lighting edits: a landing refresh must not repaint the effect
+            // controls over them.
+            if (_rgbDirty) return;
+            ApplyLightingTabUi(rec, br, zone, mixed);
+        }
+
+        void ApplyLightingTabUi(byte[] rec, int br, byte zone, string mixed)
+        {
+            if (rec == null) { _rgbStatus.Text = "No answer from the mouse (asleep or busy)."; return; }
+            ApplyRecordToUi(rec, br);
             _rgbStatus.Text = "Read " + ZoneName(zone) + " from profile " + _profile + mixed;
         }
 
@@ -2655,40 +3459,38 @@ namespace Rz3
             }
         }
 
-        void ApplyLighting()
+        // Device part of ApplyLighting: writes the zones and reads them back. Thread-agnostic, so
+        // the normal mode runs it on the worker while the lab switches run it with the raw device.
+        void LightingWriteCore(Rz2.IRzDevice dev, byte slot, byte zoneSel, byte[] payload, byte[] frame,
+            int brightness, out int ok, out int bad, out int confirmed, out string missing)
         {
-            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
-            byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
-            byte zoneSel = SelectedZone();
-            byte[] payload = BuildEffectPayload();
-            int brightness = Math.Max(0, Math.Min(100, _bright.Value));
-            int ok = 0, bad = 0;
-            try
-            {
-                foreach (byte z in LightZones)
-                {
-                    if (zoneSel != 0 && z != zoneSel) continue;
-                    bool written = payload == null
-                        ? _dev.CustomFrame(slot, BuildSingleColourFrame())
-                        : _dev.SetEffect(slot, z, payload);
-                    bool dim = _dev.SetBrightness(slot, z, (byte)brightness);
-                    if (written && dim) ok++; else bad++;
-                    Thread.Sleep(45);
-                }
-            }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); return; }
-
-            // The acknowledgement only proves the command arrived; read the record back.
-            int confirmed = 0;
-            string missing = "";
+            ok = 0; bad = 0; confirmed = 0; missing = "";
             foreach (byte z in LightZones)
             {
                 if (zoneSel != 0 && z != zoneSel) continue;
-                byte[] rec = _dev.GetEffect(slot, z);
+                bool written = payload == null
+                    ? dev.CustomFrame(slot, frame)
+                    : dev.SetEffect(slot, z, payload);
+                bool dim = dev.SetBrightness(slot, z, (byte)brightness);
+                if (written && dim) ok++; else bad++;
+                Thread.Sleep(45);
+            }
+            // The acknowledgement only proves the command arrived; read the record back.
+            foreach (byte z in LightZones)
+            {
+                if (zoneSel != 0 && z != zoneSel) continue;
+                byte[] rec = dev.GetEffect(slot, z);
                 bool good = rec != null && (payload == null ? rec[2] == 0x08 : SameEffect(rec, payload));
                 if (good) confirmed++; else missing += " " + ZoneName(z);
                 Thread.Sleep(30);
             }
+        }
+
+        // UI part of ApplyLighting (UI thread only).
+        void FinishApplyLightingUi(byte slot, byte zoneSel, byte[] payload, int brightness,
+            int ok, int bad, int confirmed, string missing)
+        {
+            _rgbDirty = false;   // the pending edits were consumed by this apply
             if (slot != RzDevice.LightSlotLive)
             {
                 RememberDesired(zoneSel, payload, brightness);
@@ -2709,7 +3511,46 @@ namespace Rz3
             if (!_quietApply) MessageBox.Show(msg);
         }
 
-        void ApplyPreset()
+        // Lab switches keep the synchronous path (raw _dev).
+        void ApplyLightingRaw()
+        {
+            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
+            byte zoneSel = SelectedZone();
+            byte[] payload = BuildEffectPayload();
+            byte[] frame = payload == null ? BuildSingleColourFrame() : null;
+            int brightness = Math.Max(0, Math.Min(100, _bright.Value));
+            int ok, bad, confirmed;
+            string missing;
+            try
+            {
+                LightingWriteCore(_dev, slot, zoneSel, payload, frame, brightness, out ok, out bad, out confirmed, out missing);
+            }
+            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); return; }
+            FinishApplyLightingUi(slot, zoneSel, payload, brightness, ok, bad, confirmed, missing);
+        }
+
+        async void ApplyLighting()
+        {
+            if (_lab) { ApplyLightingRaw(); return; }
+            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
+            byte zoneSel = SelectedZone();
+            byte[] payload = BuildEffectPayload();
+            byte[] frame = payload == null ? BuildSingleColourFrame() : null;
+            int brightness = Math.Max(0, Math.Min(100, _bright.Value));
+            int ok = 0, bad = 0, confirmed = 0;
+            string missing = "";
+            DeviceResult r = await RunOnDeviceAsync("apply-lighting", delegate(Rz2.IRzDevice dev)
+            {
+                LightingWriteCore(dev, slot, zoneSel, payload, frame, brightness, out ok, out bad, out confirmed, out missing);
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            FinishApplyLightingUi(slot, zoneSel, payload, brightness, ok, bad, confirmed, missing);
+        }
+
+        async void ApplyPreset()
         {
             if (_dev == null) { MessageBox.Show("Device not connected."); return; }
             if (_rgbPreset == null || _rgbPreset.SelectedIndex < 0 || _rgbPreset.SelectedIndex >= _rgbPresets.Count) return;
@@ -2717,13 +3558,18 @@ namespace Rz3
             byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
             byte zoneSel = SelectedZone();
             int ok = 0, bad = 0;
-            foreach (byte z in LightZones)
+            DeviceResult r = await RunOnDeviceAsync("apply-preset", delegate(Rz2.IRzDevice dev)
             {
-                if (zoneSel != 0 && z != zoneSel) continue;
-                if (_dev.SetEffect(slot, z, p.Payload)) ok++; else bad++;
-                if (p.Brightness >= 0) _dev.SetBrightness(slot, z, (byte)Math.Min(100, p.Brightness));
-                Thread.Sleep(45);
-            }
+                foreach (byte z in LightZones)
+                {
+                    if (zoneSel != 0 && z != zoneSel) continue;
+                    if (dev.SetEffect(slot, z, p.Payload)) ok++; else bad++;
+                    if (p.Brightness >= 0) dev.SetBrightness(slot, z, (byte)Math.Min(100, p.Brightness));
+                    Thread.Sleep(45);
+                }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
             byte[] rec = new byte[9];
             Array.Copy(p.Payload, 0, rec, 2, Math.Min(7, p.Payload.Length));
             ApplyRecordToUi(rec, p.Brightness);
@@ -2787,7 +3633,7 @@ namespace Rz3
             Button b = new Button { Text = text, Width = 100, Height = 22, Margin = new Padding(0, 2, 6, 0) };
             byte[] payload;
             Color c = SystemColors.Control;
-            if (_battColours.TryGetValue(key, out payload) && payload.Length >= 7)
+            if (BattColoursFor(_battEditing).TryGetValue(key, out payload) && payload.Length >= 7)
                 c = Color.FromArgb(payload[4], payload[5], payload[6]);
             b.BackColor = c;
             b.ForeColor = c.GetBrightness() > 0.55f ? Color.Black : Color.White;
@@ -2811,7 +3657,15 @@ namespace Rz3
 
         void SetBattColour(string key, byte r, byte g, byte b)
         {
-            _battColours[key] = StaticPayload(r, g, b);
+            // A real edit writes this profile's own override map (created only on edit, never on
+            // read). BattColoursFor returns a merged copy, so it cannot carry a write.
+            Dictionary<string, byte[]> map;
+            if (!_battByProfile.TryGetValue(_battEditing, out map))
+            {
+                map = new Dictionary<string, byte[]>();
+                _battByProfile[_battEditing] = map;
+            }
+            map[key] = StaticPayload(r, g, b);
             Button btn = null;
             switch (key)
             {
@@ -2837,13 +3691,111 @@ namespace Rz3
             if (!_battColours.ContainsKey("low")) _battColours["low"] = StaticPayload(0xFF, 0x00, 0x00);
         }
 
+        // Repaints the five state buttons from the editing profile's own ramp.
+        void RefreshBattButtons()
+        {
+            Dictionary<string, byte[]> cols = BattColoursFor(_battEditing);
+            PaintBattButton(_battBtnCharge, cols, "charge");
+            PaintBattButton(_battBtnFull, cols, "full");
+            PaintBattButton(_battBtnHigh, cols, "high");
+            PaintBattButton(_battBtnMid, cols, "mid");
+            PaintBattButton(_battBtnLow, cols, "low");
+        }
+
+        static void PaintBattButton(Button b, Dictionary<string, byte[]> cols, string key)
+        {
+            if (b == null) return;
+            byte[] payload;
+            Color c = SystemColors.Control;
+            if (cols.TryGetValue(key, out payload) && payload.Length >= 7) c = Color.FromArgb(payload[4], payload[5], payload[6]);
+            b.BackColor = c;
+            b.ForeColor = c.GetBrightness() > 0.55f ? Color.Black : Color.White;
+        }
+
+        // Both lighting tabs describe the same LEDs, so the note under each one is generated from
+        // the same data: the Battery colours tab says which profile it edits, and the Profile
+        // colour tab says which of its zones are driven by the battery.
+        void UpdateBatteryNotes()
+        {
+            if (_zoneBattNote == null && _battNote == null) return;
+            bool on = _rgbBattOn != null && _rgbBattOn.Checked;
+            if (!on)
+            {
+                if (_battNote != null)
+                    _battNote.Text = "Battery colours are off. Tick \"Enable battery colours\" above to turn them on.";
+                if (_zoneBattNote != null)
+                    _zoneBattNote.Text = "Battery colours are off.";
+                return;
+            }
+            int act = CurrentActiveProfile();
+            string prof = "profile " + _battEditing + " - " + DisplayName(_battEditing) +
+                (act == _battEditing ? "   [active]" : act > 0 ? "   (not active)" : "");
+            int mask = BattMaskFor(_battEditing);
+            string owned = "";
+            if ((mask & 1) != 0) owned += "scroll wheel, ";
+            if ((mask & 2) != 0) owned += "logo, ";
+            if ((mask & 4) != 0) owned += "base light, ";
+            if (owned.Length > 2) owned = owned.Substring(0, owned.Length - 2);
+            string notActive = act > 0 && act != _battEditing
+                ? " The mouse is running profile " + act + " right now, so these colours show once profile " + _battEditing + " is active."
+                : "";
+            if (_battNote != null)
+                _battNote.Text = "Editing " + prof + ". The ticked LEDs and the colours above belong to this profile only." + notActive + "\n" +
+                    (owned.Length > 0 ? "Battery-controlled here: " + owned + "." : "No LED is battery-controlled in this profile.");
+            if (_zoneBattNote != null)
+                _zoneBattNote.Text = owned.Length > 0
+                    ? "Battery-controlled in " + prof + ": " + owned + " - colour comes from the Battery colours tab."
+                    : "One lighting record per profile; presets and Dominant mode live in rz3_rgb.json.";
+        }
+
+        // The whole tab is driven by the "Enable battery colours" switch: with it off the zone
+        // checkboxes, colour buttons and step controls are greyed out, so the page cannot be
+        // half-edited while the feature does nothing.
+        void UpdateBatteryControls()
+        {
+            bool on = _rgbBattOn != null && _rgbBattOn.Checked;
+            if (_battZoneWheel != null) _battZoneWheel.Enabled = on;
+            if (_battZoneLogo != null) _battZoneLogo.Enabled = on;
+            if (_battZoneBase != null) _battZoneBase.Enabled = on;
+            if (_battBtnCharge != null) _battBtnCharge.Enabled = on;
+            if (_battBtnFull != null) _battBtnFull.Enabled = on;
+            if (_battBtnHigh != null) _battBtnHigh.Enabled = on;
+            if (_battBtnMid != null) _battBtnMid.Enabled = on;
+            if (_battBtnLow != null) _battBtnLow.Enabled = on;
+            if (_battGrad != null) _battGrad.Enabled = on;
+            if (_battBright != null) _battBright.Enabled = on;
+            if (_battMidPct != null) _battMidPct.Enabled = on;
+            if (_battLowPct != null) _battLowPct.Enabled = on;
+            if (_battCheckEvery != null) _battCheckEvery.Enabled = on;
+            if (_battApply != null) _battApply.Enabled = on;
+        }
+
+        // Reloads the Battery colours tab for the profile selected in the lighting pages.
+        void RefreshBatteryTab()
+        {
+            if (_rgbBattOn == null) return;
+            _rgbLoading = true;
+            try
+            {
+                int mask = BattMaskFor(_battEditing);
+                if (_battZoneWheel != null) _battZoneWheel.Checked = (mask & 1) != 0;
+                if (_battZoneLogo != null) _battZoneLogo.Checked = (mask & 2) != 0;
+                if (_battZoneBase != null) _battZoneBase.Checked = (mask & 4) != 0;
+                RefreshBattButtons();
+            }
+            finally { _rgbLoading = false; }
+            UpdateBatteryNotes();
+        }
+
         // The three zone checkboxes are created here so the page can simply drop them into a row;
-        // their state comes from the config that was loaded before the page existed.
+        // their state comes from the editing profile's mask (config is loaded before the page
+        // exists).
         void AdoptBattZoneCheckboxes()
         {
-            _battZoneWheel = new CheckBox { Text = "Scroll wheel", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (_battZoneMask & 1) != 0 };
-            _battZoneLogo = new CheckBox { Text = "Logo", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (_battZoneMask & 2) != 0 };
-            _battZoneBase = new CheckBox { Text = "Base light", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (_battZoneMask & 4) != 0 };
+            int mask = BattMaskFor(_battEditing);
+            _battZoneWheel = new CheckBox { Text = "Scroll wheel", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 1) != 0 };
+            _battZoneLogo = new CheckBox { Text = "Logo", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 2) != 0 };
+            _battZoneBase = new CheckBox { Text = "Base light", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 4) != 0 };
             _battZoneWheel.CheckedChanged += delegate { BattZoneChanged(); };
             _battZoneLogo.CheckedChanged += delegate { BattZoneChanged(); };
             _battZoneBase.CheckedChanged += delegate { BattZoneChanged(); };
@@ -2852,12 +3804,14 @@ namespace Rz3
         void BattZoneChanged()
         {
             if (_rgbLoading) return;
-            _battZoneMask = 0;
-            if (_battZoneWheel.Checked) _battZoneMask |= 1;
-            if (_battZoneLogo.Checked) _battZoneMask |= 2;
-            if (_battZoneBase.Checked) _battZoneMask |= 4;
+            int mask = 0;
+            if (_battZoneWheel.Checked) mask |= 1;
+            if (_battZoneLogo.Checked) mask |= 2;
+            if (_battZoneBase.Checked) mask |= 4;
+            _battZonesByProfile[_battEditing] = mask;
             _battApplied = "";
             SaveRgbConfig();
+            UpdateBatteryNotes();
             if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick();
         }
 
@@ -2866,10 +3820,31 @@ namespace Rz3
             return zone == 0x01 ? 1 : zone == 0x04 ? 2 : zone == 0x0A ? 4 : 0;
         }
 
+        // Effective ramp for a profile: the default ramp with that profile's own overrides applied
+        // on top. Read-only by design - it returns a FRESH dictionary, so a caller that merely reads
+        // a profile (the battery tick, the button repaint, a save) cannot plant an entry in
+        // _battByProfile. That silent write used to pollute the store: every profile the app ever
+        // looked at was pinned to the then-current default and re-saved into rz3_rgb.json, which is
+        // also how "profile 1 doubles as the default" kept leaking into the other profiles.
+        Dictionary<string, byte[]> BattColoursFor(byte prof)
+        {
+            Dictionary<string, byte[]> d = new Dictionary<string, byte[]>(_battColours);
+            Dictionary<string, byte[]> over;
+            if (_battByProfile.TryGetValue(prof, out over))
+                foreach (KeyValuePair<string, byte[]> kv in over) d[kv.Key] = kv.Value;
+            return d;
+        }
+
+        int BattMaskFor(byte prof)
+        {
+            int m;
+            return _battZonesByProfile.TryGetValue(prof, out m) ? (m & 7) : _battZoneMask;
+        }
+
         bool BattZoneOwned(byte zone)
         {
             int bit = BattZoneBit(zone);
-            return bit != 0 && (_battZoneMask & bit) != 0;
+            return bit != 0 && (BattMaskFor(_battActive) & bit) != 0;
         }
 
         // Linear blend between two static-colour payloads; t is 0..1.
@@ -2895,12 +3870,13 @@ namespace Rz3
             payload = null;
             int pct = _lastBatt;
             int st = _lastCharge;
+            Dictionary<string, byte[]> colours = BattColoursFor(_battActive);
             byte[] low, mid, high;
-            _battColours.TryGetValue("low", out low);
-            _battColours.TryGetValue("mid", out mid);
-            _battColours.TryGetValue("high", out high);
-            if (st == Rz2.RzDevice.ChargeCharging) { name = "charge"; return _battColours.TryGetValue("charge", out payload); }
-            if (st == Rz2.RzDevice.ChargeFull) { name = "full"; return _battColours.TryGetValue("full", out payload); }
+            colours.TryGetValue("low", out low);
+            colours.TryGetValue("mid", out mid);
+            colours.TryGetValue("high", out high);
+            if (st == Rz2.RzDevice.ChargeCharging) { name = "charge"; return colours.TryGetValue("charge", out payload); }
+            if (st == Rz2.RzDevice.ChargeFull) { name = "full"; return colours.TryGetValue("full", out payload); }
             if (pct < 0) return false;
             int lo = Math.Max(1, Math.Min(_battLowThreshold, _battMidThreshold - 1));
             int mi = Math.Max(lo + 1, _battMidThreshold);
@@ -2934,6 +3910,84 @@ namespace Rz3
         // costs nothing while the state is unchanged; a 60 s refresh re-asserts the colour after
         // another program has had a go at the LEDs. The key includes the blended colour, so a
         // gradient step is a real change even when the state name stays the same.
+        // The cap only applies while the mouse runs on its own battery (the dongle link); on the
+        // cable it can use the full range.
+        int EffectiveBrightness(int wanted)
+        {
+            if (wanted < 0) return -1;
+            int cap = 100;
+            if (_lastCharge != Rz2.RzDevice.ChargeCharging && _capBatt > 0 && _capBatt <= 100) cap = _capBatt;
+            int v = Math.Min(wanted, cap);
+            return Math.Max(0, Math.Min(100, v));
+        }
+
+        // The firmware drifts the live lighting away from what Rz3 set: a few clicks of the
+        // reactive effect eat into the zone's brightness until the glow goes dark, and a zone left
+        // alone steps down as well. Re-sending the effect (not only the brightness) is what puts it
+        // back - that is also what made "switch profile" and "apply again" cure it by hand. This
+        // checks the live brightness every couple of seconds and re-sends only when it has actually
+        // fallen, at the device's own battery brightness cap so the write cannot fight the
+        // firmware and flicker. Everything Rz3 is responsible for is covered: the battery zones and
+        // the Dominant zones, including reactive, which the user asked to keep as it is.
+        void KeepLightingAliveTick()
+        {
+            if (_lost) return;
+            if (_lab && _dev == null) return;
+            if (!_lab && (_worker == null || !_worker.Snapshot.Connected)) return;
+            if ((DateTime.Now - _lightAliveAt).TotalSeconds < 2) return;
+            _lightAliveAt = DateTime.Now;
+            bool batt = _rgbBattOn != null && _rgbBattOn.Checked;
+            bool dom = _rgbOverride != null && _rgbOverride.Checked;
+            if (!batt && !dom) return;
+            int act = CurrentActiveProfile();
+            if (act <= 0) return;
+            _battActive = (byte)act;
+            Dictionary<byte, RgbState> want = null;
+            if (dom) _rgbDesired.TryGetValue((byte)act, out want);
+            byte[] battPayload = null;
+            if (batt)
+            {
+                string bn;
+                BatteryTarget(out bn, out battPayload);
+            }
+            // Battery-owned zones are left alone here. Every write to a zone kicks off a brightness
+            // step-down in this firmware (measured: 85 -> 42 -> 21 right after a write), so
+            // re-sending them on a timer is exactly what made those LEDs pump. Left untouched they
+            // hold their value for minutes (measured 90 s+), and the battery tick's own drift check
+            // puts the colour back after a wake or a % change.
+            foreach (byte z in LightZones)
+            {
+                if (batt && BattZoneOwned(z)) continue;
+                byte[] payload = null;
+                int br = -1;
+                byte effSlot = RzDevice.LightSlotLive;
+                if (want != null)
+                {
+                    RgbState st;
+                    if (!want.TryGetValue(z, out st) || st.Payload == null || st.Payload.Length < 2) continue;
+                    byte fx = st.Payload[0];
+                    if (fx == 0x00 || fx == 0x08) continue;      // off / custom frame: nothing to keep
+                    payload = st.Payload;
+                    br = st.Brightness;
+                    // Live layer only: the firmware re-applies the whole profile (battery zones
+                    // included) whenever the stored record is written, which showed up as a dim
+                    // pulse on the battery LED. Dominant's job is the displayed lighting.
+                    effSlot = RzDevice.LightSlotLive;
+                }
+                if (payload == null) continue;
+                int target = EffectiveBrightness(br);
+                int liveBr = LiveBrightness(z);
+                if (liveBr < 0) continue;
+                // Dominant zones are only rescued when they have actually gone dark: the
+                // firmware's deliberate idle dim must not be fought, or the LED pumps.
+                int floor = Math.Max(8, (int)Math.Round(target * 0.3));
+                if (target >= 0 && liveBr >= floor) continue;
+                try { _dev.SetEffect(effSlot, z, payload); } catch { }
+                if (target >= 0) { try { _dev.SetBrightness(RzDevice.LightSlotLive, z, (byte)target); } catch { } }
+                Thread.Sleep(15);
+            }
+        }
+
         // True when every battery-owned zone already shows `payload` on the live layer. A read
         // that cannot be answered (asleep / busy) counts as "leave it alone": writing then would
         // only time out.
@@ -2942,7 +3996,7 @@ namespace Rz3
             foreach (byte z in LightZones)
             {
                 if (!BattZoneOwned(z)) continue;
-                byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, z);
+                byte[] live = LiveEffect(z);
                 if (live == null) return true;
                 if (!SameEffect(live, payload)) return false;
                 Thread.Sleep(15);
@@ -2950,11 +4004,50 @@ namespace Rz3
             return true;
         }
 
+        DateTime _battLiveAt = DateTime.MinValue;
+
+        // The key the tick uses to recognise "already applied": segment name + the blended colour.
+        static string BatteryKey(string name, byte[] payload)
+        {
+            return name + "|" + payload[4].ToString("x2") + payload[5].ToString("x2") + payload[6].ToString("x2");
+        }
+
+        // The wake-restore apply, used by the lab connect path only. Normal mode lets the battery
+        // tick's drift check restore the colour at its own gated pace - an immediate write on
+        // every sleep/reconnect cycle is exactly what faded the battery LED one step at a time.
+        void ApplyBatteryColourNow()
+        {
+            if (_rgbBattOn == null || !_rgbBattOn.Checked) return;
+            string bn;
+            byte[] bp;
+            if (!BatteryTarget(out bn, out bp)) return;
+            if (ApplyBatteryColour(bp)) _battApplied = BatteryKey(bn, bp);
+        }
+
+        // Keeps the charge-state polling in step with the user's "Check every" setting.
+        void HandleBatteryInterval()
+        {
+            if (_battTimer == null) return;
+            int ms = Math.Max(2, Math.Min(300, _battCheckSec)) * 1000;
+            if (_battTimer.Interval != ms) _battTimer.Interval = ms;
+            // 1.4: the worker's battery poll follows the same setting.
+            if (_worker != null) _worker.BatteryPollSeconds = Math.Max(2, Math.Min(300, _battCheckSec));
+        }
+
         void BatteryColourTick()
         {
-            if (_rgbBattOn == null || !_rgbBattOn.Checked || _dev == null) return;
+            if (_rgbBattOn == null || !_rgbBattOn.Checked) return;
             if (_lost) return;
-            if (_battZoneMask == 0)
+            if (_lab && _dev == null) return;
+            if (!_lab && (_worker == null || !_worker.Snapshot.Connected)) return;
+            // The mouse decides which profile is active; the ramp and the zone selection follow it.
+            int act = CurrentActiveProfile();
+            if (act > 0 && act != _battActive)
+            {
+                _battActive = (byte)act;
+                _battLiveAt = DateTime.MinValue;   // profile changed: apply the new ramp promptly
+            }
+            if (BattMaskFor(_battActive) == 0)
             {
                 if (_battStatus != null) _battStatus.Text = "No LEDs selected - tick at least one zone above.";
                 return;
@@ -2962,15 +4055,25 @@ namespace Rz3
             string name;
             byte[] payload;
             if (!BatteryTarget(out name, out payload)) return;
-            string key = name + "|" + payload[4].ToString("x2") + payload[5].ToString("x2") + payload[6].ToString("x2");
-            bool stale = (DateTime.Now - _battAppliedAt).TotalSeconds > 60;
+            string key = BatteryKey(name, payload);
+            // EVERY apply is gated to the user's "check every" pace. The old code applied the new
+            // blended colour immediately whenever the battery % moved, and every write makes this
+            // firmware step the zone brightness down (85 -> 42 -> 21): those extra writes are what
+            // slowly faded the battery LED to dark. One apply per check cycle keeps it steady.
+            if ((DateTime.Now - _battLiveAt).TotalSeconds < Math.Max(2, _battCheckSec)) return;
+            _battLiveAt = DateTime.Now;
             bool same = key == _battApplied;
             bool drift = false;
             // A sleeping mouse comes back with the profile's own colour on the live layer (the
-            // firmware restores it on wake), which silently wipes the battery colour. Checking the
-            // LEDs instead of trusting the last write is what makes the colour come back within
-            // one tick instead of after the 60 s re-assert.
-            if (same && !stale)
+            // firmware restores it on wake), which silently wipes the battery colour. Inspecting
+            // the LEDs is what makes the colour come back after a wake, but it costs a device
+            // round-trip: it runs at the user's "check every" pace, not on every 2 s tick.
+            // There is deliberately no unconditional periodic re-write here: this firmware steps
+            // the brightness down after every write (85 -> 42 -> 21), so a "re-assert every 60 s"
+            // only made the owned LED pump dim/bright on a minute cycle. BatteryColourLive() above
+            // compares the EFFECT (not the brightness), which is the whole recovery path - a wake
+            // or another RGB program changes the effect, and that is exactly what it detects.
+            if (same)
             {
                 if (BatteryColourLive(payload)) return;
                 drift = true;
@@ -2978,7 +4081,7 @@ namespace Rz3
             if (ApplyBatteryColour(payload))
             {
                 _battApplied = key;
-                _battAppliedAt = DateTime.Now;
+                _battLiveAt = DateTime.Now;
                 if (_battStatus != null)
                     _battStatus.Text = "Battery colour " + ColorTranslator.FromHtml("#" +
                         payload[4].ToString("x2") + payload[5].ToString("x2") + payload[6].ToString("x2")).Name.ToString() +
@@ -2991,9 +4094,16 @@ namespace Rz3
         // zones (the other zones were never touched).
         void RestoreStoredLighting()
         {
+            if (_lab || _worker == null) { RestoreStoredLightingRaw(); return; }
+            BeginRestoreStoredLightingAsync();
+        }
+
+        // Lab switches keep the synchronous restore (raw _dev) - --battcolortest reads the live
+        // LEDs right after this call.
+        void RestoreStoredLightingRaw()
+        {
             if (_dev == null) return;
-            int act = -1;
-            try { act = _dev.ActiveProfile(); } catch { }
+            int act = CurrentActiveProfile();
             if (act <= 0) return;
             int restored = 0;
             for (int i = 0; i < LightZones.Length; i++)
@@ -3018,37 +4128,78 @@ namespace Rz3
                 _battStatus.Text = "Battery colours off - " + restored + " zone(s) restored from profile " + act + ".";
         }
 
+        async void BeginRestoreStoredLightingAsync()
+        {
+            int act = CurrentActiveProfile();
+            if (act <= 0) return;
+            // The owned zones are pure UI state - captured before the device work starts.
+            List<byte> zones = new List<byte>();
+            foreach (byte z in LightZones) if (BattZoneOwned(z)) zones.Add(z);
+            if (zones.Count == 0) { _battApplied = ""; return; }
+            int restored = 0;
+            DeviceResult r = await RunOnDeviceAsync("restore-stored-lighting", delegate(Rz2.IRzDevice dev)
+            {
+                foreach (byte z in zones)
+                {
+                    byte[] rec = dev.GetEffect((byte)act, z);
+                    if (rec != null && rec.Length >= 9)
+                    {
+                        byte fx = rec[2];
+                        int len = (fx == 0x01 || fx == 0x05 || (fx == 0x02 && rec[3] == 0x01)) ? 7 : 4;
+                        byte[] payload = new byte[len];
+                        Array.Copy(rec, 2, payload, 0, len);
+                        dev.SetEffect((byte)act, z, payload);
+                        restored++;
+                    }
+                    int br = dev.GetBrightness((byte)act, z);
+                    if (br >= 0) dev.SetBrightness((byte)act, z, (byte)br);
+                    Thread.Sleep(35);
+                }
+                return DeviceResult.Success("done");
+            });
+            _battApplied = "";
+            if (_battStatus != null)
+                _battStatus.Text = !r.Ok
+                    ? "Battery colours off - restore failed: " + r.Message
+                    : "Battery colours off - " + restored + " zone(s) restored from profile " + act + ".";
+        }
+
         // Dominant mode: the active profile's stored lighting is what Rz3 wants, so when another
         // program changes the live LEDs (OpenRGB writes them live-only) this puts Rz3's colours
         // back. Reads are cheap and a still mouse answers in ~40 ms per zone.
         void RgbOverrideTick()
         {
-            if (_rgbOverride == null || !_rgbOverride.Checked || _dev == null) return;
+            if (_rgbOverride == null || !_rgbOverride.Checked) return;
+            if (_lab && _dev == null) return;
+            if (!_lab && (_worker == null || !_worker.Snapshot.Connected)) return;
             // Battery colours own the zones they are bound to; Dominant keeps looking after the
             // rest instead of standing down completely (that is what lets a user put the battery
             // colour on the logo and keep Dominant on the underglow).
             bool batt = _rgbBattOn != null && _rgbBattOn.Checked;
-            int act = -1;
-            try { act = _dev.ActiveProfile(); } catch { }
+            int act = CurrentActiveProfile();
             if (act <= 0) return;
+            _battActive = (byte)act;
             Dictionary<byte, RgbState> want;
             if (!_rgbDesired.TryGetValue((byte)act, out want) || want.Count == 0) return;
             bool drift = false;
             foreach (KeyValuePair<byte, RgbState> kv in want)
             {
                 if (batt && BattZoneOwned(kv.Key)) continue;
-                byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, kv.Key);
+                byte[] live = LiveEffect(kv.Key);
                 if (live == null) return;                     // asleep or busy: try next tick
                 if (!SameEffect(live, kv.Value.Payload)) { drift = true; break; }
-                Thread.Sleep(20);
             }
             if (!drift) return;
             int fixedZones = 0;
             foreach (KeyValuePair<byte, RgbState> kv in want)
             {
                 if (batt && BattZoneOwned(kv.Key)) continue;
-                if (_dev.SetEffect((byte)act, kv.Key, kv.Value.Payload)) fixedZones++;
-                if (kv.Value.Brightness >= 0) _dev.SetBrightness((byte)act, kv.Key, (byte)Math.Min(100, kv.Value.Brightness));
+                // Live layer, not the profile record: re-asserting the displayed lighting must not
+                // rewrite the stored profile. Writing the profile makes the firmware re-apply the
+                // whole profile (battery-owned zones included, at its own dimmed brightness), which
+                // is what made the battery LED pump while Dominant was busy with the other zones.
+                if (_dev.SetEffect(RzDevice.LightSlotLive, kv.Key, kv.Value.Payload)) fixedZones++;
+                if (kv.Value.Brightness >= 0) _dev.SetBrightness(RzDevice.LightSlotLive, kv.Key, (byte)Math.Min(100, kv.Value.Brightness));
                 Thread.Sleep(35);
             }
             if (fixedZones > 0)
@@ -3083,7 +4234,8 @@ namespace Rz3
                         else if (key == "BATTERY") _rgbBattSaved = val == "1";
                         else if (key == "BATTBRIGHT") int.TryParse(val, out _battBrightness);
                         else if (key == "BATTTHRESH") ParseBattThresholds(val);
-                        else if (key == "BATTZONES") { int m; if (int.TryParse(val, out m)) _battZoneMask = m & 7; }
+                        else if (key == "BATTZONES") ParseBattZones(val);
+                        else if (key == "BATTCHECK") { int s; if (int.TryParse(val, out s)) _battCheckSec = Math.Max(2, Math.Min(300, s)); }
                         else if (key == "BATTGRAD") _battGradient = val == "1";
                         else if (key == "BATT") ParseBattColour(val);
                     }
@@ -3104,9 +4256,41 @@ namespace Rz3
             if (_battLowThreshold >= _battMidThreshold) _battLowThreshold = Math.Max(1, _battMidThreshold - 10);
         }
 
+        // BATTZONES=<mask> keeps the old global meaning (it becomes the default every profile
+        // starts from); BATTZONES=<profile>|<mask> stores one profile.
+        void ParseBattZones(string val)
+        {
+            string[] p = val.Split('|');
+            if (p.Length >= 2)
+            {
+                byte prof; int m;
+                if (byte.TryParse(p[0], out prof) && int.TryParse(p[1], out m)) _battZonesByProfile[prof] = m & 7;
+                return;
+            }
+            int legacy;
+            if (int.TryParse(val, out legacy)) _battZoneMask = legacy & 7;
+        }
+
+        // BATT=<state>|<payload> is the old global ramp; BATT=<profile>|<state>|<payload> stores the
+        // ramp of one profile.
         void ParseBattColour(string val)
         {
             string[] p = val.Split('|');
+            if (p.Length >= 3)
+            {
+                byte prof;
+                if (!byte.TryParse(p[0], out prof)) return;
+                byte[] payload3 = ParseHexBytes(p[2]);
+                if (payload3.Length < 7) return;
+                Dictionary<string, byte[]> map;
+                if (!_battByProfile.TryGetValue(prof, out map))
+                {
+                    map = new Dictionary<string, byte[]>();
+                    _battByProfile[prof] = map;
+                }
+                map[p[1]] = payload3;
+                return;
+            }
             if (p.Length < 2) return;
             byte[] payload = ParseHexBytes(p[1]);
             if (payload.Length < 7) return;
@@ -3191,10 +4375,22 @@ namespace Rz3
                 sb.AppendLine("BATTERY=" + (_rgbBattOn != null && _rgbBattOn.Checked ? "1" : "0"));
                 sb.AppendLine("BATTBRIGHT=" + _battBrightness);
                 sb.AppendLine("BATTTHRESH=" + _battMidThreshold + "|" + _battLowThreshold);
-                sb.AppendLine("BATTZONES=" + _battZoneMask);
+                sb.AppendLine("BATTCHECK=" + _battCheckSec);
                 sb.AppendLine("BATTGRAD=" + (_battGradient ? "1" : "0"));
+                // The default ramp (legacy single-arg BATT= lines) is the fallback for profiles
+                // without their own entry. Every profile that was actually edited - including
+                // profile 1 - is written as its own BATT=<profile>|<state>|... line. Profile 1 no
+                // longer secretly doubles as the default: that conflation made editing profile 1
+                // rewrite the fallback, and lost profile 1's own setting whenever another profile
+                // was saved afterwards.
                 foreach (KeyValuePair<string, byte[]> kv in _battColours)
                     sb.AppendLine("BATT=" + kv.Key + "|" + HexBytes(kv.Value));
+                foreach (KeyValuePair<byte, Dictionary<string, byte[]>> pk in _battByProfile)
+                    foreach (KeyValuePair<string, byte[]> kv in pk.Value)
+                        sb.AppendLine("BATT=" + pk.Key + "|" + kv.Key + "|" + HexBytes(kv.Value));
+                sb.AppendLine("BATTZONES=" + _battZoneMask);
+                foreach (KeyValuePair<byte, int> zk in _battZonesByProfile)
+                    sb.AppendLine("BATTZONES=" + zk.Key + "|" + zk.Value);
                 File.WriteAllText(RgbConfigPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -3312,7 +4508,7 @@ namespace Rz3
             sb.AppendLine("activeProfile=" + act + " battery=" + _lastBatt + "% state=" + Rz2.RzDevice.ChargeName(_lastCharge) +
                 " link=" + Rz2.RzDevice.LinkName(_lastLink));
             sb.AppendLine("config batteryOn=" + _rgbBattSaved + " brightness=" + _battBrightness +
-                " thresholds=" + _battMidThreshold + "/" + _battLowThreshold + " zones=" + _battZoneMask + " gradient=" + _battGradient);
+                " thresholds=" + _battMidThreshold + "/" + _battLowThreshold + " zones=" + BattMaskFor(_battActive) + " gradient=" + _battGradient);
 
             byte[][] storedBefore = new byte[3][];
             for (int i = 0; i < LightZones.Length; i++)
@@ -3445,6 +4641,51 @@ namespace Rz3
             return sb.ToString();
         }
 
+        // Headless check that the Battery colours tab follows the profile selection: for every
+        // profile it runs the exact refresh the profile switch uses and prints what the widgets
+        // ended up showing next to the stored values.
+        public string BattDump()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("profiles=" + string.Join(",", Array.ConvertAll(_profileIds.ToArray(), delegate(byte b) { return b.ToString(); })));
+            for (int i = 0; i < _profileIds.Count; i++)
+            {
+                byte prof = _profileIds[i];
+                // Drive the real combo, exactly like a user click, so the test covers SelectProfile
+                // and not just the refresh helper.
+                _profiles.SelectedIndex = i;
+                Application.DoEvents();
+                _profile = prof;
+                _battEditing = prof;
+                RefreshBatteryTab();
+                Application.DoEvents();
+                Dictionary<string, byte[]> cols = BattColoursFor(prof);
+                sb.AppendLine("profile=" + prof +
+                    " mask=" + BattMaskFor(prof) +
+                    " uiMask=" + ((_battZoneWheel.Checked ? 1 : 0) | (_battZoneLogo.Checked ? 2 : 0) | (_battZoneBase.Checked ? 4 : 0)) +
+                    " charge=" + HexBytes(cols["charge"]) + " high=" + HexBytes(cols["high"]) + " mid=" + HexBytes(cols["mid"]) +
+                    " btnHigh=" + _battBtnHigh.BackColor.R + "," + _battBtnHigh.BackColor.G + "," + _battBtnHigh.BackColor.B +
+                    " note=" + (_battNote != null ? _battNote.Text.Replace("\n", " / ") : "-") +
+                    " zoneNote=" + (_zoneBattNote != null ? _zoneBattNote.Text : "-"));
+            }
+            // Edit-then-switch: a colour set on one profile must not leak into another.
+            if (_profileIds.Count >= 2)
+            {
+                byte first = _profileIds[0], second = _profileIds[1];
+                _profiles.SelectedIndex = 1;
+                Application.DoEvents();
+                sb.AppendLine("edit on profile=" + _battEditing);
+                SetBattColour("high", 0x01, 0x02, 0x03);
+                _profiles.SelectedIndex = 0;
+                Application.DoEvents();
+                sb.AppendLine("after switch back editing=" + _battEditing +
+                    " first.high=" + HexBytes(BattColoursFor(first)["high"]) +
+                    " second.high=" + HexBytes(BattColoursFor(second)["high"]) +
+                    " uiHigh=" + _battBtnHigh.BackColor.R + "," + _battBtnHigh.BackColor.G + "," + _battBtnHigh.BackColor.B);
+            }
+            return sb.ToString();
+        }
+
         // Sets the three zone checkboxes without letting their handlers fight the test.
         void SetBattZonesForTest(bool wheel, bool logo, bool baselight)
         {
@@ -3453,7 +4694,7 @@ namespace Rz3
             _battZoneLogo.Checked = logo;
             _battZoneBase.Checked = baselight;
             _rgbLoading = false;
-            _battZoneMask = (wheel ? 1 : 0) | (logo ? 2 : 0) | (baselight ? 4 : 0);
+            _battZonesByProfile[_battEditing] = (wheel ? 1 : 0) | (logo ? 2 : 0) | (baselight ? 4 : 0);
             _battApplied = "";
         }
 
@@ -3463,6 +4704,7 @@ namespace Rz3
             _lastBatt = pct;
             _lastCharge = Rz2.RzDevice.ChargeOnBattery;
             _battApplied = "";
+            _battLiveAt = DateTime.MinValue;   // 1.4 gate: this helper explicitly asks for an apply now
             BatteryColourTick();
             Thread.Sleep(100);
             byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
@@ -3487,32 +4729,39 @@ namespace Rz3
             return inside;
         }
 
-        void SendRaw()
+        async void SendRaw()
         {
             if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            byte cls = 0, cmd = 0;
+            List<byte> args = new List<byte>();
             try
             {
-                byte cls = Convert.ToByte(_rawCls.Text.Replace("0x", ""), 16);
-                byte cmd = Convert.ToByte(_rawCmd.Text.Replace("0x", ""), 16);
-                List<byte> args = new List<byte>();
+                cls = Convert.ToByte(_rawCls.Text.Replace("0x", ""), 16);
+                cmd = Convert.ToByte(_rawCmd.Text.Replace("0x", ""), 16);
                 foreach (string s in _rawArgs.Text.Split(new char[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries))
                     args.Add(Convert.ToByte(s.Replace("0x", ""), 16));
-                byte[] r = _dev.Raw(cls, cmd, args.ToArray());
-                StringBuilder sb = new StringBuilder(_rawOut.Text);
-                sb.AppendLine("> " + _rawCls.Text + " " + _rawCmd.Text + " [" + args.Count + "]");
-                if (r == null) sb.AppendLine("  no reply");
-                else
-                {
-                    sb.AppendLine("  status=0x" + r[0].ToString("x2"));
-                    StringBuilder a = new StringBuilder();
-                    for (int i = 8; i < 44; i++) a.Append(r[i].ToString("x2") + " ");
-                    sb.AppendLine("  " + a);
-                }
-                _rawOut.Text = sb.ToString();
-                _rawOut.SelectionStart = _rawOut.TextLength;
-                _rawOut.ScrollToCaret();
             }
-            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); }
+            catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); return; }
+            byte[] rep = null;
+            DeviceResult r = await RunOnDeviceAsync("raw-command", delegate(Rz2.IRzDevice dev)
+            {
+                rep = dev.Raw(cls, cmd, args.ToArray());
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            StringBuilder sb = new StringBuilder(_rawOut.Text);
+            sb.AppendLine("> " + _rawCls.Text + " " + _rawCmd.Text + " [" + args.Count + "]");
+            if (rep == null) sb.AppendLine("  no reply");
+            else
+            {
+                sb.AppendLine("  status=0x" + rep[0].ToString("x2"));
+                StringBuilder a = new StringBuilder();
+                for (int i = 8; i < 44; i++) a.Append(rep[i].ToString("x2") + " ");
+                sb.AppendLine("  " + a);
+            }
+            _rawOut.Text = sb.ToString();
+            _rawOut.SelectionStart = _rawOut.TextLength;
+            _rawOut.ScrollToCaret();
         }
 
         // ---------------- write mappings ----------------
@@ -3829,7 +5078,18 @@ namespace Rz3
             sb.AppendLine("verify mode1 side5=" + BitConverter.ToString(_map[1].Data) + " type=0x" + _map[1].OutType.ToString("x2"));
             _hsMode.Checked = false;
 
-            if (count1 > count0) _dev.DeleteProfile(id);
+            if (count1 > count0)
+            {
+                // The mouse can be asleep right after the write test; a single refused delete used
+                // to leak the temp profile on the device. Retry with backoff and report the truth.
+                bool del = false;
+                for (int a = 0; a < 5 && !del; a++)
+                {
+                    try { del = _dev.DeleteProfile(id); } catch { }
+                    if (!del) Thread.Sleep(400);
+                }
+                sb.AppendLine("tempProfileDeleted=" + del);
+            }
             else sb.AppendLine("WARNING: create did not add a profile, nothing deleted");
             LoadProfiles();
             sb.AppendLine("profilesLeft=" + _profileIds.Count);
@@ -3881,19 +5141,33 @@ namespace Rz3
             return sb.ToString();
         }
 
-        int ApplyRows(out string failed)
+        // Prepares the rows to write (UI thread: reads the table and the combo boxes) and returns
+        // the parallel index list so the caller can clear the right _dirty flags afterwards.
+        void PrepareRows(List<MapEntry> todo, List<int> idx)
         {
-            int ok = 0, fails = 0;
-            StringBuilder sb = new StringBuilder();
             for (int i = 0; i < _map.Count; i++)
             {
                 if (_onlyDirty.Checked && !_dirty[i]) continue;
-                MapEntry m = BuildEntry(i);
-                byte[] args = m.Args(_profile);
+                todo.Add(BuildEntry(i));
+                idx.Add(i);
+            }
+        }
+
+        // Writes the prepared records with the echo check and retry. Thread-agnostic: it touches
+        // only the device (and the passed-in lists), so the worker can run it off the UI thread.
+        int WriteRowsCore(Rz2.IRzDevice dev, byte profile, List<MapEntry> todo, out bool[] written, out string failed)
+        {
+            int ok = 0, fails = 0;
+            StringBuilder sb = new StringBuilder();
+            written = new bool[todo.Count];
+            for (int t = 0; t < todo.Count; t++)
+            {
+                MapEntry m = todo[t];
+                byte[] args = m.Args(profile);
                 bool done = false;
-                for (int t = 0; t < 3 && !done; t++)
+                for (int attempt = 0; attempt < 3 && !done; attempt++)
                 {
-                    byte[] r = Tx(0x02, 0x0C, args, (byte)args.Length);
+                    byte[] r = dev.Transact(0x02, 0x0C, args, (byte)args.Length);
                     if (r != null && r[0] == 0x02)
                     {
                         done = true;
@@ -3902,14 +5176,13 @@ namespace Rz3
                     }
                     if (!done) Thread.Sleep(80);
                 }
-                if (done) { ok++; _dirty[i] = false; fails = 0; }
+                if (done) { ok++; written[t] = true; fails = 0; }
                 else
                 {
                     sb.AppendLine("  - " + m.Label);
                     fails++;
                     if (fails >= 3)
                     {
-                        MarkLost("Device stopped answering (asleep, unplugged or held by Synapse).");
                         sb.AppendLine("  (device lost - remaining rows skipped)");
                         break;
                     }
@@ -3920,7 +5193,21 @@ namespace Rz3
             return ok;
         }
 
-        void ApplyMap()
+        // Lab switches still use the synchronous version (raw _dev): prepare + write + clear the
+        // dirty flags in one go. The normal-mode button (ApplyMap) runs the same core on the
+        // worker instead.
+        int ApplyRows(out string failed)
+        {
+            List<MapEntry> todo = new List<MapEntry>();
+            List<int> idx = new List<int>();
+            PrepareRows(todo, idx);
+            bool[] written;
+            int ok = WriteRowsCore(_dev, _profile, todo, out written, out failed);
+            for (int t = 0; t < idx.Count; t++) if (written[t]) _dirty[idx[t]] = false;
+            return ok;
+        }
+
+        async void ApplyMap()
         {
             if (_dev == null && !TryReattach())
             {
@@ -3936,15 +5223,26 @@ namespace Rz3
                     "Writing all rows now can disable buttons you did not touch. Write anyway?",
                     "Incomplete read", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             }
-            string failed;
-            int ok;
-            try { ok = ApplyRows(out failed); }
-            catch (Exception ex)
+            // Prepare on the UI thread (combo boxes), write on the worker thread.
+            List<MapEntry> todo = new List<MapEntry>();
+            List<int> idx = new List<int>();
+            PrepareRows(todo, idx);
+            string failed = "";
+            bool[] written = null;
+            int ok = 0;
+            DeviceResult r = await RunOnDeviceAsync("write-mappings", delegate(Rz2.IRzDevice dev)
             {
-                MessageBox.Show("Write failed: " + ex.Message + "\n\nClose Razer Synapse and press Reconnect.");
+                ok = WriteRowsCore(dev, _profile, todo, out written, out failed);
+                return DeviceResult.Success("done");
+            });
+            for (int t = 0; t < idx.Count && written != null && t < written.Length; t++)
+                if (written[t]) _dirty[idx[t]] = false;
+            if (!r.Ok)
+            {
+                MessageBox.Show("Write failed: " + r.Message + "\n\nClose Razer Synapse and press Reconnect.");
                 return;
             }
-            if (ok == 0 && failed.Length > 0 && _dev == null)
+            if (ok == 0 && failed.Length > 0)
             {
                 MessageBox.Show("The device dropped off the bus. Press Reconnect.");
                 return;
@@ -4283,11 +5581,119 @@ namespace Rz3
         }
 
         // Device-side actions callable from a host trigger (DPI stage, profile, lighting).
+        // The host engine (its own thread) calls this for Device actions. 1.4: in normal mode the
+        // device work runs on the DEVICE worker (the UI thread is never touched here) and the
+        // post-action UI refresh is marshaled to the UI thread; the engine thread only waits for
+        // the device part. Lab mode keeps the pre-1.4 path (marshal to UI + raw device).
         string DeviceActionCore(string what)
+        {
+            if (_dev == null) return "no device";
+            string w = (what ?? "").Trim().ToLowerInvariant();
+            if (_lab) return DeviceActionCoreRaw(w);
+            switch (w)
+            {
+                case "dpiup":
+                case "dpidown":
+                case "dpicycle": return DpiStageAction(w);
+                case "profnext":
+                case "profprev": return ProfileStepAction(w);
+                case "lighttoggle": return LightToggleAction();
+            }
+            return "unknown device action: " + w;
+        }
+
+        string DpiStageAction(string w)
+        {
+            string res = "";
+            try
+            {
+                DeviceResult r = RunOnDeviceAsync("device-action:" + w, delegate(Rz2.IRzDevice dev)
+                {
+                    int act;
+                    ushort[] st = dev.GetDpiStages(_profile, out act);
+                    if (st == null || st.Length == 0) { res = "dpi table unreadable"; return DeviceResult.Success("done"); }
+                    int next = (w == "dpidown") ? act - 1 : act + 1;
+                    if (next > st.Length) next = 1;
+                    if (next < 1) next = st.Length;
+                    if (!dev.SetDpiStage(_profile, next)) { res = "stage switch refused"; return DeviceResult.Success("done"); }
+                    int now;
+                    dev.GetDpiStages(_profile, out now);
+                    res = "dpi stage " + now + " = " + st[Math.Max(0, Math.Min(st.Length - 1, now - 1))] + " dpi";
+                    return DeviceResult.Success("done");
+                }).Result;
+                if (!r.Ok) return "device action failed: " + r.Message;
+            }
+            catch (Exception ex) { return "device action failed: " + ex.Message; }
+            if (IsHandleCreated)
+            {
+                try { BeginInvoke(new Action(delegate { LoadProfileSettings(); })); } catch { }
+            }
+            return res;
+        }
+
+        string ProfileStepAction(string w)
+        {
+            string res = "";
+            try
+            {
+                DeviceResult r = RunOnDeviceAsync("device-action:" + w, delegate(Rz2.IRzDevice dev)
+                {
+                    List<byte> ids = FreshIdsCore(dev);
+                    if (ids.Count < 2) { res = "only one profile"; return DeviceResult.Success("done"); }
+                    int act = -1;
+                    try { act = dev.ActiveProfile(); } catch { }
+                    int ix = ids.IndexOf((byte)act);
+                    if (ix < 0) ix = 0;
+                    int step = (w == "profnext") ? 1 : -1;
+                    ix = (ix + step + ids.Count) % ids.Count;
+                    byte target = ids[ix];
+                    if (!dev.SetActiveProfile(target)) { res = "profile switch refused"; return DeviceResult.Success("done"); }
+                    res = "profile " + target;
+                    return DeviceResult.Success("done");
+                }).Result;
+                if (!r.Ok) return "device action failed: " + r.Message;
+            }
+            catch (Exception ex) { return "device action failed: " + ex.Message; }
+            if (IsHandleCreated)
+            {
+                try { BeginInvoke(new Action(delegate { LoadProfiles(); })); } catch { }
+            }
+            return res;
+        }
+
+        string LightToggleAction()
+        {
+            string res = "";
+            try
+            {
+                DeviceResult r = RunOnDeviceAsync("device-action:lighttoggle", delegate(Rz2.IRzDevice dev)
+                {
+                    int act = -1;
+                    try { act = dev.ActiveProfile(); } catch { }
+                    byte slot = act > 0 ? (byte)act : RzDevice.LightSlotLive;
+                    byte[] rec = dev.GetEffect(RzDevice.LightSlotLive, 0x04);
+                    bool isOff = rec != null && rec[2] == 0x00;
+                    foreach (byte z in LightZones)
+                    {
+                        if (isOff) dev.EffectSpectrum(slot, z); else dev.EffectOff(slot, z);
+                        Thread.Sleep(30);
+                    }
+                    res = isOff ? "lighting on" : "lighting off";
+                    return DeviceResult.Success("done");
+                }).Result;
+                if (!r.Ok) return "device action failed: " + r.Message;
+            }
+            catch (Exception ex) { return "device action failed: " + ex.Message; }
+            return res;
+        }
+
+        // The pre-1.4 path, kept for the lab switches: marshal to the UI thread and use the raw
+        // device directly (the lab tests exercise the transport, not the worker).
+        string DeviceActionCoreRaw(string what)
         {
             if (InvokeRequired)
             {
-                try { return (string)Invoke(new Func<string, string>(DeviceActionCore), new object[] { what }); }
+                try { return (string)Invoke(new Func<string, string>(DeviceActionCoreRaw), new object[] { what }); }
                 catch { return "ui busy"; }
             }
             if (_dev == null) return "no device";
@@ -4368,38 +5774,83 @@ namespace Rz3
 
         // Reads the normal + Hypershift mapping of the selected profile and records every input
         // whose output is one of our F13..F24 triggers.
-        void ScanTriggerBindings()
+        // The trigger scan's device part, thread-agnostic: one list per trigger slot plus an "any
+        // page read at all" flag.
+        void ScanTriggerBindingsCore(Rz2.IRzDevice dev, byte prof, out List<string>[] bound, out bool any)
+        {
+            List<string>[] b = new List<string>[HostTrigger.Count];
+            for (int i = 0; i < b.Length; i++) b[i] = new List<string>();
+            bool ok = false;
+            for (byte mode = 0; mode <= 1; mode++)
+            {
+                List<KeyValuePair<byte, byte[]>> recs = dev.ReadMappings(prof, mode);
+                if (recs == null) continue;
+                ok = true;
+                foreach (KeyValuePair<byte, byte[]> kv in recs)
+                {
+                    byte[] d = kv.Value;
+                    if (d == null || d.Length < 2) continue;
+                    if (d[0] != OutTypes.Keyboard) continue;
+                    // data = [modifier, usage]
+                    byte usage = d.Length >= 3 ? d[2] : d[1];
+                    byte mod = d.Length >= 3 ? d[1] : (byte)0;
+                    if (mod != 0) continue;
+                    int slot = HostTrigger.SlotOfUsage(usage);
+                    if (slot < 0) continue;
+                    int ix = Array.IndexOf(MapTable.InputIds, kv.Key);
+                    string name = ix >= 0 ? MapTable.InputNames[ix] : ("input 0x" + kv.Key.ToString("x2"));
+                    b[slot].Add(name + (mode == 1 ? " / Hypershift" : ""));
+                }
+            }
+            bound = b;
+            any = ok;
+        }
+
+        void ApplyTriggerScanUi(List<string>[] bound, bool ok)
+        {
+            for (int i = 0; i < _triggerBoundTo.Length && i < bound.Length; i++) _triggerBoundTo[i] = bound[i];
+            _bindScanOk = ok;
+        }
+
+        // Lab switches keep the synchronous scan (raw _dev).
+        void ScanTriggerBindingsRaw()
         {
             for (int i = 0; i < _triggerBoundTo.Length; i++) _triggerBoundTo[i] = new List<string>();
             _bindScanOk = false;
             if (_dev == null) return;
             try
             {
-                bool any = false;
-                for (byte mode = 0; mode <= 1; mode++)
-                {
-                    List<KeyValuePair<byte, byte[]>> recs = _dev.ReadMappings(_profile, mode);
-                    if (recs == null) continue;
-                    any = true;
-                    foreach (KeyValuePair<byte, byte[]> kv in recs)
-                    {
-                        byte[] d = kv.Value;
-                        if (d == null || d.Length < 2) continue;
-                        if (d[0] != OutTypes.Keyboard) continue;
-                        // data = [modifier, usage]
-                        byte usage = d.Length >= 3 ? d[2] : d[1];
-                        byte mod = d.Length >= 3 ? d[1] : (byte)0;
-                        if (mod != 0) continue;
-                        int slot = HostTrigger.SlotOfUsage(usage);
-                        if (slot < 0) continue;
-                        int ix = Array.IndexOf(MapTable.InputIds, kv.Key);
-                        string name = ix >= 0 ? MapTable.InputNames[ix] : ("input 0x" + kv.Key.ToString("x2"));
-                        _triggerBoundTo[slot].Add(name + (mode == 1 ? " / Hypershift" : ""));
-                    }
-                }
-                _bindScanOk = any;
+                List<string>[] bound;
+                bool any;
+                ScanTriggerBindingsCore(_dev, _profile, out bound, out any);
+                ApplyTriggerScanUi(bound, any);
             }
             catch { _bindScanOk = false; }
+        }
+
+        // The awaitable scan; callers that repaint rows after it must await this.
+        async Task ScanTriggerBindingsAsync()
+        {
+            if (_lab) { ScanTriggerBindingsRaw(); return; }
+            if (_worker == null) return;
+            byte prof = _profile;
+            List<string>[] bound = null;
+            bool any = false;
+            DeviceResult r = await RunOnDeviceAsync("scan-triggers", delegate(Rz2.IRzDevice dev)
+            {
+                ScanTriggerBindingsCore(dev, prof, out bound, out any);
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) return;
+            ApplyTriggerScanUi(bound, any);
+        }
+
+        void ScanTriggerBindings()
+        {
+            if (_lab) { ScanTriggerBindingsRaw(); return; }
+            // Fire-and-forget in normal mode; errors surface through the command result. Callers
+            // that must repaint after the scan await ScanTriggerBindingsAsync.
+            Task scan = ScanTriggerBindingsAsync();
         }
 
         static string JoinShort(List<string> l)
@@ -4409,12 +5860,36 @@ namespace Rz3
             return l[0] + " +" + (l.Count - 1) + " more";
         }
 
-        void LoadHostPage()
+        void LoadHostPage() { LoadHostPage(++_selectGen); }
+
+        void LoadHostPage(int gen)
+        {
+            if (_lab) { LoadHostPageRaw(); return; }
+            if (_worker == null) return;
+            BeginLoadHostPageAsync(gen);
+        }
+
+        // Lab switches keep the synchronous path (raw _dev).
+        void LoadHostPageRaw()
         {
             if (_hostKind == null) return;
+            ScanTriggerBindingsRaw();
+            ApplyHostPageUi(_profile);
+        }
+
+        // Row filling only (UI thread); the trigger scan is separate (it reads the device).
+        void ApplyHostPageUi(byte prof)
+        {
+            if (_hostKind == null) return;
+            // 1.4: never repaint rows the user is mid-edit in (async loads land while typing).
+            for (int s = 0; s < HostTrigger.Count; s++)
+            {
+                if ((_hostKind[s] != null && _hostKind[s].Focused) ||
+                    (_hostValue[s] != null && _hostValue[s].Focused) ||
+                    (_hostParam[s] != null && _hostParam[s].Focused)) return;
+            }
             _loading = true;
-            HostAction[] arr = ActionsFor(_profile);
-            ScanTriggerBindings();
+            HostAction[] arr = ActionsFor(prof);
             for (int s = 0; s < HostTrigger.Count; s++)
             {
                 HostAction a = arr[s];
@@ -4437,6 +5912,22 @@ namespace Rz3
             _loading = false;
             for (int s = 0; s < HostTrigger.Count; s++) MarkHostRow(s);
             RefreshHostStatus();
+        }
+
+        async void BeginLoadHostPageAsync(int gen)
+        {
+            byte prof = _profile;
+            List<string>[] bound = null;
+            bool scanOk = false;
+            DeviceResult r = await RunOnDeviceAsync("load-host-page", delegate(Rz2.IRzDevice dev)
+            {
+                ScanTriggerBindingsCore(dev, prof, out bound, out scanOk);
+                return DeviceResult.Success("done");
+            });
+            if (gen != _selectGen) return;
+            if (!r.Ok) return;
+            ApplyTriggerScanUi(bound, scanOk);
+            ApplyHostPageUi(prof);
         }
 
         void SaveHostRow(int slot)
@@ -4548,7 +6039,7 @@ namespace Rz3
             HostLog(HostTrigger.Name(slot) + ": " + res);
         }
 
-        void BindHostSlot(int slot)
+        async void BindHostSlot(int slot)
         {
             if (_hostKind == null || _hostBind == null) return;
             SaveHostRow(slot);
@@ -4567,8 +6058,9 @@ namespace Rz3
             bool ok = WriteRaw(_profile, (byte)mode, rec);
             LoadMappings();
             // Other rows may now be free or newly taken: refresh every row's binding state, not
-            // just this one, so the table always matches the device.
-            ScanTriggerBindings();
+            // just this one, so the table always matches the device. The scan is async now, so
+            // the rows repaint after it lands.
+            await ScanTriggerBindingsAsync();
             for (int i = 0; i < HostTrigger.Count; i++) MarkHostRow(i);
             RefreshHostStatus();
             MessageBox.Show(ok
@@ -4794,7 +6286,42 @@ namespace Rz3
         // to show: the profile combo used to stay on index 0 ("Power save") while the device held
         // another value, which is what "the profile is stuck on Power save" looked like. When a
         // value cannot be read the control is disabled and says so.
+        // Probes once per connection whether the firmware stores a power profile (the control is
+        // hidden when it does not, so a restart can never look like a reset). Normal mode runs
+        // the probe on the worker; lab keeps the synchronous read.
+        async void RefreshPowerProfileSupport()
+        {
+            if (_lab || _worker == null)
+            {
+                try { _pwProfileSupported = _dev.PowerProfileSupported(); }
+                catch { _pwProfileSupported = false; }
+                return;
+            }
+            DeviceResult r = await RunOnDeviceAsync("power-profile-support", delegate(Rz2.IRzDevice dev)
+            {
+                return dev.PowerProfileSupported() ? DeviceResult.Success("yes") : DeviceResult.Success("no");
+            });
+            _pwProfileSupported = r.Ok && r.Message == "yes";
+        }
+
         void LoadPowerTab()
+        {
+            if (_lab) { LoadPowerTabRaw(); return; }
+            if (_pwSleep == null) return;
+            if (_worker == null || !_worker.Snapshot.Connected)
+            {
+                _loading = true;
+                _pwSleep.Enabled = false; _pwLow.Enabled = false; _pwProfile.Enabled = false;
+                _pwProfile.SelectedIndex = -1;
+                _pwPowerNote.Text = "Not connected - device settings are hidden until the mouse answers.";
+                _loading = false;
+                return;
+            }
+            BeginLoadPowerTabAsync();
+        }
+
+        // Lab switches keep the synchronous read (raw _dev).
+        void LoadPowerTabRaw()
         {
             if (_pwSleep == null) return;
             _loading = true;
@@ -4855,6 +6382,64 @@ namespace Rz3
                         : failed + " of 3 setting(s) could not be read (the mouse may be asleep). " +
                           "They are disabled so a stale value is never shown - press Refresh.";
             }
+            ApplyPowerTabPolicyUi();
+        }
+
+        async void BeginLoadPowerTabAsync()
+        {
+            ushort sleep = 0;
+            int low = -1, prof = -1;
+            DeviceResult r = await RunOnDeviceAsync("load-power-tab", delegate(Rz2.IRzDevice dev)
+            {
+                try { sleep = dev.GetIdleTime(); } catch { }
+                try { low = dev.GetLowBattery(); } catch { }
+                try { prof = dev.GetPowerProfile(); } catch { }
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) return;
+            _loading = true;
+            int read = 0, failed = 0;
+            if (sleep > 0)
+            {
+                int v = Math.Max((int)_pwSleep.Minimum, Math.Min((int)_pwSleep.Maximum, (int)sleep));
+                _pwSleep.Value = v; _pwSleep.Enabled = true; read++;
+            }
+            else { _pwSleep.Enabled = false; failed++; }
+            if (low >= 0)
+            {
+                _pwLow.Value = Math.Max(5, Math.Min(100, low)); _pwLow.Enabled = true; read++;
+            }
+            else { _pwLow.Enabled = false; failed++; }
+            if (_pwProfileSupported)
+            {
+                if (prof >= 0 && prof <= 2)
+                {
+                    _pwProfile.SelectedIndex = prof; _pwProfile.Enabled = true; read++;
+                }
+                else
+                {
+                    _pwProfile.SelectedIndex = -1; _pwProfile.Enabled = false; failed++;
+                }
+            }
+            else
+            {
+                _pwProfile.SelectedIndex = -1;
+                _pwProfile.Enabled = false;
+            }
+            if (!_pwProfileSupported)
+                _pwPowerNote.Text = "Power profile is not stored by this firmware (it acknowledges the " +
+                    "command but always reports 0), so the control is disabled instead of showing a " +
+                    "value nobody set.";
+            else
+                _pwPowerNote.Text = failed == 0
+                    ? "Read from the mouse: sleep " + sleep + " s, warning " + low + " %, profile " + prof + "."
+                    : failed + " of 3 setting(s) could not be read (the mouse may be asleep). " +
+                      "They are disabled so a stale value is never shown - press Refresh.";
+            ApplyPowerTabPolicyUi();
+        }
+
+        void ApplyPowerTabPolicyUi()
+        {
             _pwDimOnBattery.Checked = _pwPolicy.DimOnBattery;
             _pwLightOffOnBattery.Checked = _pwPolicy.LightOffOnBattery;
             _pwNotifyLow.Checked = _pwPolicy.NotifyLow;
@@ -4874,10 +6459,24 @@ namespace Rz3
                 int pct = -1;
                 int st = Rz2.RzDevice.ChargeUnknown;
                 int link = Rz2.RzDevice.LinkNone;
-                if (_dev != null)
+                if (_lab || _worker == null)
                 {
-                    st = _dev.ChargeState(out pct);
-                    link = _dev.LinkMode;
+                    if (_dev != null)
+                    {
+                        st = _dev.ChargeState(out pct);
+                        link = _dev.LinkMode;
+                    }
+                }
+                else
+                {
+                    // 1.4: mirror the worker's snapshot (the device read happens on its thread).
+                    DeviceSnapshot s = _worker.Snapshot;
+                    if (s != null && s.Connected)
+                    {
+                        pct = s.Battery;
+                        st = s.Charge;
+                        link = s.Link;
+                    }
                 }
                 _pwLive.Text = (pct >= 0 ? pct + "%  " : "") +
                     Rz2.RzDevice.ChargeName(st) + "  \u2022  " + Rz2.RzDevice.LinkName(link);
@@ -4887,84 +6486,95 @@ namespace Rz3
 
         // Writes the three device-held power settings and VERIFIES each one by reading it back.
         // A write that the firmware accepts but does not store used to look successful; now the
-        // dialog says what the device actually kept.
-        void ApplyPowerTab()
+        // dialog says what the device actually kept. 1.4: the device work runs on the worker.
+        async void ApplyPowerTab()
         {
             if (_dev == null) { MessageBox.Show("Device not connected."); return; }
-            StringBuilder sb = new StringBuilder();
+            bool sleepEnabled = _pwSleep.Enabled;
+            ushort wantSleep = sleepEnabled ? (ushort)_pwSleep.Value : (ushort)0;
+            bool lowEnabled = _pwLow.Enabled;
+            int wantLow = lowEnabled ? (int)_pwLow.Value : 0;
+            bool profEnabled = _pwProfileSupported && _pwProfile.Enabled && _pwProfile.SelectedIndex >= 0;
+            int wantProf = profEnabled ? _pwProfile.SelectedIndex : -1;
+            ushort sleepGot = 0;
+            int lowGot = -1;
+            bool profileFailed = false;
+            string report = "";
             int ok = 0, bad = 0;
-
-            if (_pwSleep.Enabled)
+            DeviceResult r = await RunOnDeviceAsync("apply-power-tab", delegate(Rz2.IRzDevice dev)
             {
-                try
+                StringBuilder sb = new StringBuilder();
+                if (sleepEnabled)
                 {
-                    ushort want = (ushort)_pwSleep.Value;
-                    _dev.SetIdleTime(want);
-                    Thread.Sleep(80);
-                    ushort got = _dev.GetIdleTime();
-                    if (got == want) { ok++; sb.AppendLine("Sleep time: " + want + " s  (verified)"); }
-                    else
+                    try
                     {
-                        bad++;
-                        sb.AppendLine("Sleep time: asked " + want + " s, device kept " + got + " s");
-                        if (got >= 60 && got <= 900) _pwSleep.Value = got;
+                        dev.SetIdleTime(wantSleep);
+                        Thread.Sleep(80);
+                        sleepGot = dev.GetIdleTime();
+                        if (sleepGot == wantSleep) { ok++; sb.AppendLine("Sleep time: " + wantSleep + " s  (verified)"); }
+                        else { bad++; sb.AppendLine("Sleep time: asked " + wantSleep + " s, device kept " + sleepGot + " s"); }
                     }
+                    catch (Exception ex) { bad++; sb.AppendLine("Sleep time failed: " + ex.Message); }
                 }
-                catch (Exception ex) { bad++; sb.AppendLine("Sleep time failed: " + ex.Message); }
-            }
-            else sb.AppendLine("Sleep time: skipped (not readable, press Refresh first)");
+                else sb.AppendLine("Sleep time: skipped (not readable, press Refresh first)");
 
-            if (_pwLow.Enabled)
-            {
-                try
+                if (lowEnabled)
                 {
-                    int want = (int)_pwLow.Value;
-                    _dev.SetLowBattery(want);
-                    Thread.Sleep(80);
-                    int got = _dev.GetLowBattery();
-                    if (Math.Abs(got - want) <= 1) { ok++; sb.AppendLine("Low battery warning: " + want + " %  (verified)"); }
-                    else
+                    try
                     {
-                        bad++;
-                        sb.AppendLine("Low battery warning: asked " + want + " %, device kept " + got + " %");
-                        if (got >= 0) _pwLow.Value = Math.Max(5, Math.Min(100, got));
+                        dev.SetLowBattery(wantLow);
+                        Thread.Sleep(80);
+                        lowGot = dev.GetLowBattery();
+                        if (Math.Abs(lowGot - wantLow) <= 1) { ok++; sb.AppendLine("Low battery warning: " + wantLow + " %  (verified)"); }
+                        else { bad++; sb.AppendLine("Low battery warning: asked " + wantLow + " %, device kept " + lowGot + " %"); }
                     }
+                    catch (Exception ex) { bad++; sb.AppendLine("Low battery failed: " + ex.Message); }
                 }
-                catch (Exception ex) { bad++; sb.AppendLine("Low battery failed: " + ex.Message); }
-            }
-            else sb.AppendLine("Low battery warning: skipped (not readable, press Refresh first)");
+                else sb.AppendLine("Low battery warning: skipped (not readable, press Refresh first)");
 
-            if (_pwProfileSupported && _pwProfile.Enabled && _pwProfile.SelectedIndex >= 0)
-            {
-                try
+                if (profEnabled)
                 {
-                    int want = _pwProfile.SelectedIndex;
-                    bool stored = _dev.SetPowerProfile((byte)want);
-                    int got = _dev.GetPowerProfile();
-                    if (stored && got == want) { ok++; sb.AppendLine("Power profile: " + want + "  (verified)"); }
-                    else
+                    try
                     {
-                        bad++;
-                        sb.AppendLine("Power profile: asked " + want + ", device reports " + got +
-                            "  (this firmware acknowledges the write but does not store it)");
-                        _pwProfileSupported = false;
-                        _pwProfile.SelectedIndex = -1;
-                        _pwProfile.Enabled = false;
+                        bool stored = dev.SetPowerProfile((byte)wantProf);
+                        int got = dev.GetPowerProfile();
+                        if (stored && got == wantProf) { ok++; sb.AppendLine("Power profile: " + wantProf + "  (verified)"); }
+                        else
+                        {
+                            bad++;
+                            profileFailed = true;
+                            sb.AppendLine("Power profile: asked " + wantProf + ", device reports " + got +
+                                "  (this firmware acknowledges the write but does not store it)");
+                        }
                     }
+                    catch (Exception ex) { bad++; sb.AppendLine("Power profile failed: " + ex.Message); }
                 }
-                catch (Exception ex) { bad++; sb.AppendLine("Power profile failed: " + ex.Message); }
+                else sb.AppendLine("Power profile: skipped (not stored by this firmware)");
+
+                sb.AppendLine();
+                sb.AppendLine(ok + " applied and verified, " + bad + " not stored.");
+                if (bad > 0)
+                    sb.AppendLine("The mouse is asleep or the firmware does not keep this value; wake the mouse and apply again.");
+                report = sb.ToString();
+                return DeviceResult.Success("done");
+            });
+            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+
+            // Deferred UI corrections for values the device refused.
+            if (sleepEnabled && sleepGot != wantSleep && sleepGot >= 60 && sleepGot <= 900) _pwSleep.Value = sleepGot;
+            if (lowEnabled && lowGot >= 0 && Math.Abs(lowGot - wantLow) > 1) _pwLow.Value = Math.Max(5, Math.Min(100, lowGot));
+            if (profileFailed)
+            {
+                _pwProfileSupported = false;
+                _pwProfile.SelectedIndex = -1;
+                _pwProfile.Enabled = false;
             }
-            else sb.AppendLine("Power profile: skipped (not stored by this firmware)");
 
             SavePowerPolicy();
             ApplyPowerPolicy(true);
-            sb.AppendLine();
-            sb.AppendLine(ok + " applied and verified, " + bad + " not stored.");
-            if (bad > 0)
-                sb.AppendLine("The mouse is asleep or the firmware does not keep this value; wake the mouse and apply again.");
             _pwStatus.Text = "Applied " + DateTime.Now.ToString("HH:mm:ss") +
                 " (" + ok + " verified" + (bad > 0 ? ", " + bad + " failed" : "") + ")";
-            MessageBox.Show(sb.ToString(), "Power settings");
+            MessageBox.Show(report, "Power settings");
             LoadPowerTab();
         }
 
@@ -5007,8 +6617,7 @@ namespace Rz3
         // compares effect records - does not fight the dimming. Slot is the active profile.
         void SetAllBrightness(byte percent)
         {
-            int act = -1;
-            try { act = _dev.ActiveProfile(); } catch { }
+            int act = CurrentActiveProfile();
             byte slot = act > 0 ? (byte)act : _profile;
             bool batt = _rgbBattOn != null && _rgbBattOn.Checked;
             foreach (byte z in LightZones)
@@ -5026,7 +6635,7 @@ namespace Rz3
             if (!_pwPolicy.NotifyLow || _tray == null || _dev == null) return;
             try
             {
-                int batt = _dev.Battery();
+                int batt = BatteryNow();
                 int threshold = (int)_pwLow.Value;
                 if (batt >= 0 && batt <= threshold && !_pwPolicy.NotifiedLow)
                 {
@@ -6219,8 +7828,296 @@ namespace Rz3
             check("assembly version matches the source constant",
                 av.Length == 0 || av == VersionInfo.Version);
 
+            // Battery colours are per profile: a profile's ramp must not leak into another one, and
+            // a profile that defines only some states inherits the rest from the default ramp.
+            _battColours.Clear();
+            _battByProfile.Clear();
+            _battZonesByProfile.Clear();
+            InitBattColourDefaults();
+            ParseBattColour("high|01-00-00-01-11-22-33");
+            ParseBattColour("2|high|01-00-00-01-aa-bb-cc");
+            ParseBattZones("2");
+            ParseBattZones("3|1");
+            check("battery ramp: legacy line is the default", BattColoursFor(1)["high"][4] == 0x11 && BattColoursFor(4)["high"][4] == 0x11);
+            check("battery ramp: per-profile override is isolated", BattColoursFor(2)["high"][4] == 0xAA && BattColoursFor(1)["high"][4] == 0x11);
+            check("battery ramp: missing states inherit the default", BattColoursFor(2)["low"][4] == 0xFF);
+            check("battery zones: per profile override", BattMaskFor(3) == 1 && BattMaskFor(2) == 2);
+            check("battery ramp: reading a profile does not pollute the store", !_battByProfile.ContainsKey(4));
+            _battColours.Clear();
+            _battByProfile.Clear();
+            _battZonesByProfile.Clear();
+            InitBattColourDefaults();
+            _battZoneMask = 7;
+
+            // The reported "cycling loses my battery setting" bug: profile 1 and profile 3 must keep
+            // independent zone masks AND colours across a save/reload round trip. Before the fix,
+            // profile 1's mask was written as the DEFAULT (BATTZONES=2), profile 1's own entry was
+            // never stored, and reading a profile planted a per-profile colour entry - so cycling
+            // profiles mixed the two up and dropped the "off" mask of profile 3.
+            // The round trip writes the real rz3_rgb.json, so it snapshots and restores that file
+            // around itself: a headless run (e.g. --logictest on the installed exe) must never
+            // clobber the user's config.
+            string rgbCfg = RgbConfigPath;
+            string rgbSnap = null;
+            if (File.Exists(rgbCfg)) rgbSnap = File.ReadAllText(rgbCfg);
+            try
+            {
+                _battZonesByProfile[1] = 2;                               // profile 1 -> logo only
+                _battZonesByProfile[3] = 0;                               // profile 3 -> off
+                Dictionary<string, byte[]> p1 = new Dictionary<string, byte[]>();
+                p1["high"] = StaticPayload(0x10, 0x20, 0x30);
+                _battByProfile[1] = p1;
+                SaveRgbConfig();
+                _battZonesByProfile.Clear();
+                _battByProfile.Clear();
+                _battColours.Clear();
+                _battZoneMask = 0;
+                LoadRgbConfig();
+                check("battery zones: save/load keeps profile1=logo and profile3=off",
+                    BattMaskFor(1) == 2 && BattMaskFor(3) == 0);
+                check("battery zones: untouched profile inherits the true default, not profile 1's mask",
+                    BattMaskFor(2) == 7);
+                check("battery ramp: save/load keeps the profile1 colour override",
+                    BattColoursFor(1)["high"][4] == 0x10);
+            }
+            finally
+            {
+                try
+                {
+                    if (rgbSnap != null) File.WriteAllText(rgbCfg, rgbSnap);
+                    else if (File.Exists(rgbCfg)) File.Delete(rgbCfg);
+                }
+                catch { }
+            }
+
+            // -----------------------------------------------------------------------------
+            // Rz3 1.4 F0: DeviceWorker + DeviceSnapshot foundation (headless, FakeDevice).
+            // The worker is the single owner of the device; commands run serially on its own
+            // thread and publish an immutable snapshot. The UI context is passed as null so the
+            // tests are deterministic without a message loop.
+            // -----------------------------------------------------------------------------
+            {
+                FakeDevice fake = new FakeDevice();
+                fake.BatteryValue = 76;
+                fake.ChargeValue = Rz2.RzDevice.ChargeOnBattery;
+                fake.LinkValue = Rz2.RzDevice.LinkWireless;
+                fake.ActiveProfileId = 2;
+                fake.ProfileIds = new byte[] { 1, 2, 3 };
+                fake.MaxBatt = 85;
+                DeviceWorker w = new DeviceWorker(delegate { return fake; }, null);
+                try
+                {
+                    DeviceResult rc = w.Post(new ConnectCommand()).Result;
+                    check("worker: connect opens the device and fills the core snapshot",
+                        rc.Ok && w.Snapshot.Connected && w.Snapshot.Battery == 76 &&
+                        w.Snapshot.Charge == Rz2.RzDevice.ChargeOnBattery &&
+                        w.Snapshot.ActiveProfile == 2 && w.Snapshot.ProfileIds.Length == 3 &&
+                        w.Snapshot.MaxBrightnessOnBattery == 85 && fake.IsOpen);
+
+                    List<string> order = new List<string>();
+                    var ta = w.Post(new DelegateCommand("first", delegate(DeviceContext cx, DeviceSnapshot s)
+                        { lock (order) order.Add("first"); return DeviceResult.Success("first"); }));
+                    var tb = w.Post(new DelegateCommand("second", delegate(DeviceContext cx, DeviceSnapshot s)
+                        { lock (order) order.Add("second"); return DeviceResult.Success("second"); }));
+                    ta.Wait();
+                    tb.Wait();
+                    bool orderOk;
+                    lock (order) orderOk = order.Count == 2 && order[0] == "first" && order[1] == "second";
+                    check("worker: commands execute serially in posted order", orderOk);
+
+                    DeviceSnapshot seen = null;
+                    w.SnapshotChanged += delegate(DeviceSnapshot s) { seen = s; };
+                    DeviceResult rr = w.Post(new RefreshCoreCommand()).Result;
+                    check("worker: refresh publishes the new snapshot to subscribers",
+                        rr.Ok && seen != null && seen.Connected && seen.Battery == 76);
+
+                    // F2: WriteCommand runs a multi-step operation on the device...
+                    DeviceResult wr = w.Post(new WriteCommand("write-op", delegate(Rz2.IRzDevice dev)
+                    {
+                        dev.SetEffect(RzDevice.LightSlotLive, 0x04, new byte[] { 0x01, 0x00, 0x00, 0x01, 0x77, 0x66, 0x55 });
+                        return DeviceResult.Success("done");
+                    })).Result;
+                    check("worker: WriteCommand runs a multi-step operation on the device",
+                        wr.Ok && fake.EffectLive != null && fake.EffectLive.Length == 7 && fake.EffectLive[4] == 0x77);
+                    // ...and a throwing one drops the device with a dark snapshot.
+                    DeviceResult wf = w.Post(new WriteCommand("write-bad", delegate(Rz2.IRzDevice dev)
+                    {
+                        throw new InvalidOperationException("boom");
+                    })).Result;
+                    check("worker: WriteCommand failure drops the device", !wf.Ok && !w.Snapshot.Connected && !fake.IsOpen);
+
+                    DeviceResult rd = w.Post(new DisconnectCommand()).Result;
+                    check("worker: disconnect closes the device and darkens the snapshot",
+                        rd.Ok && !w.Snapshot.Connected && w.Snapshot.ProfileIds.Length == 0 && !fake.IsOpen);
+
+                    fake.ConnectFailures = 1;
+                    DeviceResult rf = w.Post(new ConnectCommand()).Result;
+                    check("worker: a failed open reports failure and leaves the snapshot dark",
+                        !rf.Ok && !w.Snapshot.Connected && !fake.IsOpen);
+                    fake.BatteryValue = 40;
+                    DeviceResult r3 = w.Post(new ConnectCommand()).Result;
+                    check("worker: a later connect succeeds and refreshes the snapshot",
+                        r3.Ok && w.Snapshot.Connected && w.Snapshot.Battery == 40 && fake.IsOpen);
+                }
+                finally
+                {
+                    w.Dispose();
+                }
+            }
+
+            // -----------------------------------------------------------------------------
+            // Rz3 1.4 F1b: snapshot change detection + the worker's poll pipeline.
+            // -----------------------------------------------------------------------------
+            {
+                FakeDevice f3 = new FakeDevice();
+                f3.BatteryValue = 41;
+                DeviceSnapshot a = DeviceSnapshot.RefreshBatteryOnly(f3, null);
+                check("snapshot: battery refresh builds a fresh snapshot", a != null && a.Battery == 41 && a.Connected);
+                DeviceSnapshot b = DeviceSnapshot.RefreshBatteryOnly(f3, a);
+                check("snapshot: unchanged battery refresh returns the same snapshot", ReferenceEquals(a, b));
+                f3.BatteryValue = 42;
+                DeviceSnapshot c = DeviceSnapshot.RefreshBatteryOnly(f3, b);
+                check("snapshot: changed battery refresh returns a new snapshot", !ReferenceEquals(b, c) && c.Battery == 42);
+                f3.BatteryValue = -1;
+                check("snapshot: failed battery refresh returns null", DeviceSnapshot.RefreshBatteryOnly(f3, c) == null);
+                DeviceSnapshot d = DeviceSnapshot.RefreshActiveOnly(f3, null);
+                check("snapshot: active-profile refresh returns a new snapshot", d != null && d.ActiveProfile == 1);
+                check("snapshot: unchanged active-profile refresh returns the same snapshot",
+                    ReferenceEquals(d, DeviceSnapshot.RefreshActiveOnly(f3, d)));
+            }
+            {
+                FakeDevice f4 = new FakeDevice();
+                f4.BatteryValue = 55;
+                f4.ChargeValue = Rz2.RzDevice.ChargeOnBattery;
+                f4.LinkValue = Rz2.RzDevice.LinkWireless;
+                DeviceWorker w2 = new DeviceWorker(delegate { return f4; }, null);
+                try
+                {
+                    w2.BatteryPollSeconds = 2;
+                    w2.Post(new ConnectCommand()).Wait();
+                    // Change the fake AFTER the connect: only the poll can pick these up.
+                    f4.BatteryValue = 66;
+                    f4.ActiveProfileId = 3;
+                    f4.EffectLive = new byte[] { 0x01, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC };
+                    f4.BrightnessLive = 71;
+                    w2.LightingPollEnabled = true;
+                    bool batt = false, act = false, light = false;
+                    for (int i = 0; i < 60 && !(batt && act && light); i++)
+                    {
+                        Thread.Sleep(150);
+                        DeviceSnapshot s2 = w2.Snapshot;
+                        if (s2.Connected && s2.Battery == 66) batt = true;
+                        if (s2.Connected && s2.ActiveProfile == 3) act = true;
+                        ZoneLight zl = s2.LiveZone(0x04);
+                        if (zl != null && zl.Effect.Length == 7 && zl.Effect[4] == 0xAA && zl.Brightness == 71) light = true;
+                    }
+                    check("worker poll: battery/active/lighting changes are published without commands", batt && act && light);
+                    // Two failed battery polls drop the device; the refused factory keeps it dark.
+                    f4.ConnectFailures = 1000;
+                    f4.BatteryValue = -1;
+                    bool dark = false;
+                    for (int i = 0; i < 40 && !dark; i++)
+                    {
+                        Thread.Sleep(150);
+                        if (!w2.Snapshot.Connected) dark = true;
+                    }
+                    check("worker poll: repeated battery-read failures drop the device", dark && !f4.IsOpen);
+                }
+                finally
+                {
+                    w2.Dispose();
+                }
+            }
+
             sb.AppendLine();
             sb.AppendLine("pass=" + pass + " fail=" + fail);
+            return sb.ToString();
+        }
+
+        // 1.4 F1a lab check: exercises DeviceWorker + DeviceProxy against the REAL device. Run
+        // with the tray closed (two handles on the mouse mix the replies). Static: it needs no
+        // form, so nothing else in this process can touch the device while it runs.
+        public static string WorkerProbe()
+        {
+            StringBuilder sb = new StringBuilder();
+            DeviceWorker w = new DeviceWorker(delegate { return RzDevice.Find(); }, null);
+            DeviceProxy p = new DeviceProxy(w);
+            try
+            {
+                DeviceResult r = w.Post(new ConnectCommand()).Result;
+                sb.AppendLine("connectOk=" + r.Ok + " msg=" + r.Message);
+                if (!r.Ok) return sb.ToString();
+                sb.AppendLine("connected=" + w.Snapshot.Connected + " path=" + w.Snapshot.DevicePath);
+                sb.AppendLine("firmware=" + (p.Firmware() ?? "n/a"));
+                int pct;
+                int chg = p.ChargeState(out pct);
+                sb.AppendLine("battery=" + pct + "% charge=" + RzDevice.ChargeName(chg) + " link=" + RzDevice.LinkName(p.LinkMode));
+                sb.AppendLine("activeProfile=" + p.ActiveProfile() + " profileCount=" + w.Snapshot.ProfileIds.Length + " maxProfiles=" + p.MaxProfiles());
+                // Diagnostic: which profiles exist (id, name, GUID) and what the bottom profile
+                // button is assigned. GUIDs reveal the slots Synapse has allocated name areas for.
+                List<byte> ids = new List<byte>();
+                byte[] rep = p.Transact(0x05, 0x81, new byte[80], 80);
+                if (rep != null && rep[0] == 0x02)
+                    for (int i = 9; i < 88; i++) { if (rep[i] == 0) break; ids.Add(rep[i]); }
+                sb.AppendLine("profileIds=" + string.Join(",", ids));
+                foreach (byte pid in ids)
+                {
+                    string nm = "";
+                    byte[] guid = null;
+                    try { nm = p.GetProfileName(pid) ?? ""; } catch { }
+                    try { guid = p.GetProfileGuid(pid); } catch { }
+                    sb.AppendLine("prof" + pid + "=" + nm.Replace(",", ";") + " guid=" + (guid == null ? "none" : BitConverter.ToString(guid)));
+                }
+                foreach (byte mode in new byte[] { 0, 1 })
+                {
+                    List<KeyValuePair<byte, byte[]>> recs = p.ReadMappings(1, mode);
+                    byte[] rec = null;
+                    if (recs != null)
+                        foreach (KeyValuePair<byte, byte[]> kv in recs)
+                            if (kv.Key == 0x0E) rec = kv.Value;
+                    sb.AppendLine("profileButton mode" + mode + "=" + (rec == null ? "none" : BitConverter.ToString(rec)));
+                }
+                // Active profile sampled over time (5 samples, 1.5 s apart): catches a flapping
+                // profile switch (e.g. a stuck bottom button) without pressing anything.
+                string flap = "";
+                for (int i = 0; i < 5; i++)
+                {
+                    if (i > 0) Thread.Sleep(1500);
+                    flap += p.ActiveProfile() + " ";
+                }
+                sb.AppendLine("activeSamples=" + flap.Trim());
+                ushort[] dpi = p.GetDpi(1);
+                sb.AppendLine("dpi(1)=" + (dpi != null && dpi.Length >= 2 ? dpi[0] + "x" + dpi[1] : "n/a"));
+                // F4: the device ops the Device actions use, through the worker. Writing the
+                // CURRENT stage back is a no-op on the device.
+                int actStage;
+                ushort[] stages = p.GetDpiStages(1, out actStage);
+                sb.AppendLine("dpiStages=" + (stages == null ? "n/a" : string.Join(",", stages)) + " activeStage=" + actStage);
+                if (stages != null && stages.Length > 0 && actStage >= 1 && actStage <= stages.Length)
+                    sb.AppendLine("setSameStage=" + p.SetDpiStage(1, actStage));
+                byte[] eff = p.GetEffect(RzDevice.LightSlotLive, 0x04);
+                sb.AppendLine("liveLogo=" + (eff == null ? "n/a" : BitConverter.ToString(eff)));
+                sb.AppendLine("maxBrightnessOnBattery=" + p.MaxBrightnessOnBattery());
+                // F1b: the worker's own poll fills the snapshot without any posted command.
+                w.LightingPollEnabled = true;
+                w.BatteryPollSeconds = 3;
+                Thread.Sleep(4500);
+                DeviceSnapshot s = w.Snapshot;
+                ZoneLight zl = s.LiveZone(0x04);
+                sb.AppendLine("poll: connected=" + s.Connected + " battery=" + s.Battery + " active=" + s.ActiveProfile +
+                    " logoEffect=" + (zl != null && zl.Effect.Length > 0 ? BitConverter.ToString(zl.Effect) : "n/a") +
+                    " logoBrightness=" + (zl != null ? zl.Brightness : -1));
+                DeviceResult rd = w.Post(new DisconnectCommand()).Result;
+                sb.AppendLine("disconnectOk=" + rd.Ok + " nowConnected=" + w.Snapshot.Connected);
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("ERROR: " + ex.Message);
+            }
+            finally
+            {
+                w.Dispose();
+            }
             return sb.ToString();
         }
 
@@ -6770,6 +8667,18 @@ namespace Rz3
                 f.Close();
                 return;
             }
+            if (args.Length > 0 && args[0] == "--battdump")
+            {
+                Application.EnableVisualStyles();
+                MainForm f = new MainForm();
+                f.Show();
+                Application.DoEvents();
+                Thread.Sleep(1500);
+                Application.DoEvents();
+                System.IO.File.WriteAllText("rz3_battdump.txt", f.BattDump());
+                f.Close();
+                return;
+            }
             if (args.Length > 0 && args[0] == "--traytest")
             {
                 Application.EnableVisualStyles();
@@ -6929,6 +8838,11 @@ namespace Rz3
                 f.Close();
                 return;
             }
+            if (args.Length > 0 && args[0] == "--workertest")
+            {
+                System.IO.File.WriteAllText("rz3_workertest.txt", MainForm.WorkerProbe());
+                return;
+            }
             if (args.Length > 0 && args[0] == "--logictest")
             {
                 Application.EnableVisualStyles();
@@ -7036,6 +8950,54 @@ namespace Rz3
                 System.IO.File.WriteAllText("rz3_probe.txt", sb.ToString());
                 return;
             }
+            // --delprofile <id>: deletes one profile id straight from the device (with retries, so
+            // a sleeping mouse cannot refuse the cleanup). Lab-only; reports the resulting list.
+            if (args.Length >= 2 && args[0] == "--delprofile")
+            {
+                byte pid;
+                if (!byte.TryParse(args[1], out pid)) { System.IO.File.WriteAllText("rz3_delprofile.txt", "bad id: " + args[1]); return; }
+                StringBuilder sb = new StringBuilder();
+                Rz2.RzDevice d = Rz2.RzDevice.Find();
+                if (d == null) sb.AppendLine("device: none");
+                else
+                {
+                    bool ok = d.Open();
+                    sb.AppendLine("open=" + ok);
+                    if (ok)
+                    {
+                        string before = "";
+                        try
+                        {
+                            byte[] r0 = d.Transact(0x05, 0x81, new byte[80], 80);
+                            List<byte> l0 = new List<byte>();
+                            if (r0 != null && r0[0] == 0x02) for (int i = 9; i < 88; i++) { if (r0[i] == 0) break; l0.Add(r0[i]); }
+                            before = string.Join(",", l0);
+                        }
+                        catch { }
+                        sb.AppendLine("before=" + before);
+                        bool del = false;
+                        for (int a = 0; a < 6 && !del; a++)
+                        {
+                            try { del = d.DeleteProfile(pid); } catch { }
+                            if (!del) Thread.Sleep(400);
+                        }
+                        sb.AppendLine("deleted=" + del);
+                        string after = "";
+                        try
+                        {
+                            byte[] r1 = d.Transact(0x05, 0x81, new byte[80], 80);
+                            List<byte> l1 = new List<byte>();
+                            if (r1 != null && r1[0] == 0x02) for (int i = 9; i < 88; i++) { if (r1[i] == 0) break; l1.Add(r1[i]); }
+                            after = string.Join(",", l1);
+                        }
+                        catch { }
+                        sb.AppendLine("after=" + after);
+                        d.Close();
+                    }
+                }
+                System.IO.File.WriteAllText("rz3_delprofile.txt", sb.ToString());
+                return;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -7097,3 +9059,5 @@ namespace Rz3
         }
     }
 }
+
+

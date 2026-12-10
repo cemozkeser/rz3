@@ -9,7 +9,7 @@ namespace Rz2
 {
     // Razer HID control channel: 90-byte feature reports, report id 0.
     // Framing derived from OpenRazer (GPL) driver sources, verified against this device.
-    public class RzDevice
+    public class RzDevice : IRzDevice
     {
         const int DIGCF_PRESENT = 0x02, DIGCF_DEVICEINTERFACE = 0x10;
         const uint FILE_SHARE_R = 1, FILE_SHARE_W = 2, OPEN_EXISTING = 3;
@@ -739,6 +739,17 @@ namespace Rz2
             byte[] r = Read2(0x07, 0x80, new byte[0], 0x02);
             if (!Ok(r)) return -1;
             return (int)Math.Round(r[9] / 255.0 * 100.0);
+        }
+
+        // "LED max brightness on battery mode" (Razer class 07 cmd 82, one byte, 0-100). The
+        // firmware holds the LEDs at or below this while the mouse runs on its own battery; the
+        // factory default is 85. Writing more than this makes the firmware pull the LED back down,
+        // which reads as a flicker, so callers should keep their writes at or below this value.
+        public int MaxBrightnessOnBattery()
+        {
+            byte[] r = Read2(0x07, 0x82, new byte[0], 0x01);
+            if (!Ok(r)) return -1;
+            return r[8];
         }
         // Charging is NOT readable from this firmware: 07/84 is "time to sleep on battery" and
         // always answers 00 00, and the real charging command (07/85, Razer header [3,7,133])

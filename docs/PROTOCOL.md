@@ -340,8 +340,11 @@ chars). Writing it as the 250-byte (`0xFA`) area size corrupts the slot.
 - Deleting the active profile makes the device activate another one.
 - Profile 1 is the factory slot and has no name area at all.
 - The bottom profile button carries the "switch profile" action; `04` = next, `03` = previous.
-  The `05` / `06` cycle variants and fixed-target `[02, profileId]` are accepted by the firmware
-  but the wrap-around behaviour is **unverified**.
+  The `05` / `06` "cycle" variants are accepted by the firmware but **do not cycle the whole
+  set** — on this firmware `05` behaves as a first↔last toggle (verified 10.12.2026: with profiles
+  `1,2,3,4` it only went `1 ↔ 4`). The working way to get a wrapping chain is to write `04`
+  (next) into the profile button of **every** profile, both layers: each profile's button then
+  calls the next one and the chain wraps across the whole set.
 
 ---
 
@@ -467,6 +470,7 @@ battery mode (`0F/83`) answers `0x03` — not supported.
 |---|---|---|
 | `07/80` | battery level | percent |
 | `07/81` / `07/01` | low battery threshold read / write | stores `5..100` exactly |
+| `07/82` | **max LED brightness on battery** | one byte `0..100`, factory default `85`. The firmware holds the live LEDs at or below this while on battery; writes above it get pulled back down (reads as a flicker). |
 | `07/83` / `07/03` | time to sleep read / write | stores `10..65535` seconds exactly |
 | `07/84` | **time to sleep on battery mode** | returns `00 00` — this is *not* charging state |
 | `07/85` | device charging status | answers `0x05`, **not supported** |
@@ -479,6 +483,20 @@ battery mode (`0F/83`) answers `0x03` — not supported.
 Razer's own protocol module names it **"Get Time to Sleep Mode on Battery Mode"** — it is a sleep
 duration. Charging state is `07/85`, which this firmware does not implement. Rz3 now derives the
 charging indication from the link/level combination and says so instead of pretending.
+
+### The brightness step-down trap
+
+This firmware **steps a zone's live brightness down after every write** (measured `85 → 42 → 21`,
+then lower). It is not a one-off: each additional live-layer write takes another step. The
+practical rules that follow:
+
+- Re-asserting a colour on a timer (even every 60 s) makes the LED pump dim → bright → dim, and
+  writing on every battery-percent change fades it to dark. Colour re-applies must be rare and are
+  paced by the user's "Check every" setting.
+- The battery-colour recovery path compares the **effect** (not the brightness), so the firmware's
+  own idle dimming is not fought; a wake or another RGB program changes the effect and that is
+  exactly what triggers the one re-apply.
+- The stored profile record is not affected: the step-down is a live-layer brightness behaviour.
 
 ### The power profile trap
 
