@@ -267,6 +267,28 @@ namespace Rz2
             return "0x" + sb.ToString();
         }
 
+        // The printed serial number (Razer class 0x00, cmd 0x82). The device returns it as ASCII
+        // in the argument area; this is the string on the mouse's bottom sticker (measured on this
+        // unit 15.12.2026: 00/82 -> "PM2511H33700120"). Unlike Firmware() (00/81, which reads all
+        // zero on this unit - the real version lives in the container header / bootloader), 00/82
+        // is populated, so Rz3 can show the actual unit identity.
+        // Parse: collect printable ASCII from byte 8 until the first NUL. A leading length/marker
+        // byte (< 0x20) is skipped by the printable filter, so the offset of the string does not
+        // matter. Returns null when the command does not answer or the string is empty.
+        public string SerialNumber()
+        {
+            byte[] r = Transact(0x00, 0x82, new byte[] { 0x00, 0x00 }, 0x02);
+            if (!Ok(r)) return null;
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int i = 8; i < 88; i++)
+            {
+                if (r[i] == 0) break;
+                if (r[i] >= 0x20 && r[i] <= 0x7E) sb.Append((char)r[i]);
+            }
+            string s = sb.ToString();
+            return s.Length > 0 ? s : null;
+        }
+
         // ---- DPI ---------------------------------------------------------
         // DPI lives in a per-profile "class" table addressed by the profile id itself
         // (04/86 read, 04/06 write). Class index 0 is only the volatile mirror of whichever

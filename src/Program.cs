@@ -113,6 +113,12 @@ namespace Rz3
         readonly Dictionary<byte, int> _battZonesByProfile = new Dictionary<byte, int>();
         byte _battEditing = 1;        // profile shown in the Battery colours tab
         byte _battActive = 1;         // profile the mouse is actually running
+        BatteryDriver _battDrv = new BatteryDriver();
+        BattBand _battBand = BattBand.None;   // last band, for hysteresis
+        BattDecision _battLastGood;           // last decision that was valid, for "level unreadable"
+        string _battLastLogLine = "";
+        TabControl _lightTabs;        // Profile colour / Battery colours sub-tabs
+        Button _zoneBattGo;           // "Open Battery colours" shortcut on the Profile colour page
         int _battCheckSec = 15;       // how often the live layer is inspected for drift
         int _battBrightness = 85;
         int _battMidThreshold = 60;
@@ -175,6 +181,11 @@ namespace Rz3
             try { Icon = TrayIconFactory.AppIcon(); } catch { }
             Font = new Font("Segoe UI", 9f);
 
+            // 1.5.0: the state lives in one shared folder now (see AppPaths). Pull anything an older
+            // version left next to its own exe across before the first read below - once, and
+            // without overwriting what is already there.
+            string movedSettings = AppPaths.MigrateLegacy();
+
             // Preferences and the action table must be loaded *before* the pages are built: the
             // checkboxes take their initial state from these fields.
             _trayShowBattery = UiPrefs.GetBool("tray.batteryOnIcon", false);
@@ -185,6 +196,7 @@ namespace Rz3
             LoadHostTable();
             LoadPowerPolicy();
             LoadRgbConfig();
+            if (movedSettings.Length > 0) HostLog(movedSettings);
 
             _tabs = new TabControl { Dock = DockStyle.Fill };
             _tabs.TabPages.Add(BuildProfilesPage());
@@ -1007,6 +1019,7 @@ namespace Rz3
             TabControl sub = new TabControl { Dock = DockStyle.Fill };
             sub.TabPages.Add(BuildProfileColourPage());
             sub.TabPages.Add(BuildBatteryColourPage());
+            _lightTabs = sub;
             lp.Controls.Add(sub);
             _rgbBanner = Banner("Stored inside profile", true);
             lp.Controls.Add(_rgbBanner);
@@ -1032,7 +1045,7 @@ namespace Rz3
             _zone = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
             _zone.Items.AddRange(new object[] { "All zones", "Scroll wheel", "Logo", "Base light (underglow)" });
             _zone.SelectedIndex = 0;
-            _zone.SelectedIndexChanged += delegate { if (!_rgbLoading) RefreshLightingTab(); };
+            _zone.SelectedIndexChanged += delegate { if (!_rgbLoading) { RefreshLightingTab(); UpdateZoneOwnershipUi(); } };
             _effect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
             _effect.Items.AddRange(new object[] {
                 "Off", "Static colour", "Breathing (colour)", "Breathing (random)",
@@ -1113,11 +1126,18 @@ namespace Rz3
 
             Label ln = new Label
             {
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                MaximumSize = new Size(520, 0),   // wrap inside the cell, leave room for the button
+                Margin = new Padding(0, 5, 10, 0),
                 Text = "One lighting record per profile; presets and Dominant mode live in rz3_rgb.json."
             };
             _zoneBattNote = ln;
-            lt.Controls.Add(ln, 1, 12);
+            _zoneBattGo = new Button { Text = "Open Battery colours", Width = 165, Height = 24, Visible = false };
+            _zoneBattGo.Click += delegate { if (_lightTabs != null) _lightTabs.SelectedIndex = 1; };
+            FlowLayoutPanel noteRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            noteRow.Controls.Add(ln);
+            noteRow.Controls.Add(_zoneBattGo);
+            lt.Controls.Add(noteRow, 1, 12);
 
             lp.Controls.Add(lt);
             return lp;
@@ -1148,11 +1168,8 @@ namespace Rz3
                 SaveRgbConfig();
                 UpdateWorkerLightingPoll();
                 UpdateBatteryControls();
-                if (_rgbBattOn.Checked)
-                {
-                    _battApplied = "";
-                    BatteryColourTick();
-                }
+                UpdateZoneOwnershipUi();
+                if (_rgbBattOn.Checked) BatteryColourTick(true);
                 else RestoreStoredLighting();
             };
             AddRow(bt, 0, "Battery colours", _rgbBattOn);
@@ -1184,9 +1201,9 @@ namespace Rz3
             {
                 if (_rgbLoading) return;
                 _battGradient = _battGrad.Checked;
-                _battApplied = "";
+                _battBand = BattBand.None;
                 SaveRgbConfig();
-                if (_rgbBattOn.Checked) BatteryColourTick();
+                BatteryColourTick(true);
             };
             bt.Controls.Add(new Label { Text = "Gradient", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 3);
             bt.Controls.Add(_battGrad, 1, 3);
@@ -1198,28 +1215,28 @@ namespace Rz3
             {
                 if (_rgbLoading) return;
                 _battBrightness = (int)_battBright.Value;
-                _battApplied = "";
                 SaveRgbConfig();
+                BatteryColourTick(true);      // a config change is a user action: never pace it
             };
             nrow.Controls.Add(_battBright);
-            nrow.Controls.Add(new Label { Text = "   Medium at %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+            nrow.Controls.Add(new Label { Text = "   Medium from %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
             _battMidPct = new NumericUpDown { Minimum = 10, Maximum = 95, Value = _battMidThreshold, Width = 55 };
             _battMidPct.ValueChanged += delegate
             {
                 if (_rgbLoading) return;
                 _battMidThreshold = (int)_battMidPct.Value;
-                _battApplied = "";
                 SaveRgbConfig();
+                BatteryColourTick(true);      // a threshold change must show immediately
             };
             nrow.Controls.Add(_battMidPct);
-            nrow.Controls.Add(new Label { Text = "   Low at %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+            nrow.Controls.Add(new Label { Text = "   Low from %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
             _battLowPct = new NumericUpDown { Minimum = 1, Maximum = 80, Value = _battLowThreshold, Width = 55 };
             _battLowPct.ValueChanged += delegate
             {
                 if (_rgbLoading) return;
                 _battLowThreshold = (int)_battLowPct.Value;
-                _battApplied = "";
                 SaveRgbConfig();
+                BatteryColourTick(true);      // a threshold change must show immediately
             };
             nrow.Controls.Add(_battLowPct);
             nrow.Controls.Add(new Label { Text = "   Check every", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
@@ -1237,7 +1254,7 @@ namespace Rz3
             bt.Controls.Add(nrow, 1, 4);
 
             FlowLayoutPanel arow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            _battApply = MkButton("Apply now", delegate { _battApplied = ""; BatteryColourTick(); });
+            _battApply = MkButton("Apply now", delegate { BatteryColourTick(true); });
             arow.Controls.Add(_battApply);
             bt.Controls.Add(new Label { Text = "", Dock = DockStyle.Fill }, 0, 5);
             bt.Controls.Add(arow, 1, 5);
@@ -1249,7 +1266,7 @@ namespace Rz3
             _battNote = new Label
             {
                 Dock = DockStyle.Fill,
-                Text = "Only the ticked LEDs change. The profile keeps its own colour and gets it back when this is switched off.\n" +
+                Text = "MASTER settings: they apply to every profile. Only the ticked LEDs change; for the rest the profile keeps its own colour.\n" +
                        "Charging/full need the cable or dock; through the dongle the level decides."
             };
             bt.Controls.Add(_battNote, 1, 7);
@@ -1386,10 +1403,14 @@ namespace Rz3
                 }
                 string fw = "";
                 try { fw = _dev.Firmware(); } catch { }
-                string shortPath = _dev.Path;
-                int h = shortPath.IndexOf('#');
-                if (h > 0 && shortPath.Length > h + 1) shortPath = shortPath.Substring(h + 1);
-                _connText = "Connected: " + shortPath + (fw != null && fw.Length > 0 ? ("   firmware " + fw) : "");
+                string sn = "";
+                try { sn = _dev.SerialNumber() ?? ""; } catch { }
+                // Footer info = a clean device-state line: link + identity, not the raw HID path
+                // (the path stays reachable via --probe). The device's current state lives here on
+                // purpose rather than in a separate tab.
+                _connText = "Connected · " + Rz2.RzDevice.LinkName(_dev.LinkMode)
+                    + (sn.Length > 0 ? (" · S/n " + sn) : "")
+                    + (fw != null && fw.Length > 0 ? (" · firmware " + fw) : "");
                 _status.Text = _connText;
                 _reconTimer.Stop();
                 RefreshBattery();
@@ -1480,16 +1501,21 @@ namespace Rz3
         void OnDeviceConnected(DeviceSnapshot s)
         {
             _lost = false;
-            string shortPath = s.DevicePath == null ? "" : s.DevicePath;
-            int h = shortPath.IndexOf('#');
-            if (h > 0 && shortPath.Length > h + 1) shortPath = shortPath.Substring(h + 1);
-            _connText = "Connected: " + shortPath + (string.IsNullOrEmpty(s.Firmware) ? "" : "   firmware " + s.Firmware);
+            // Footer info = a clean device-state line: link + identity, not the raw HID path.
+            _connText = "Connected · " + Rz2.RzDevice.LinkName(s.Link)
+                + (string.IsNullOrEmpty(s.Serial) ? "" : " · S/n " + s.Serial)
+                + (string.IsNullOrEmpty(s.Firmware) ? "" : " · firmware " + s.Firmware);
             _status.Text = _connText;
             if (_reconTimer != null) _reconTimer.Stop();
             RefreshBattery();
             if (s.MaxBrightnessOnBattery > 0 && s.MaxBrightnessOnBattery <= 100) _capBatt = s.MaxBrightnessOnBattery;
             if (_battTimer != null) _battTimer.Start();
             if (_watchTimer != null) _watchTimer.Start();
+            // A reconnect is a state event: the firmware has just put the profile's own colour back
+            // on the live layer (that is the sleep -> wake path). With read-before-write in the
+            // driver this costs nothing when the LEDs are already right, and it repairs a wake in
+            // one step instead of waiting for a check cycle.
+            try { ApplyBatteryColourNow(); } catch { }
             LoadProfiles();
             LoadDeviceState();
             RefreshPowerProfileSupport();
@@ -1967,7 +1993,7 @@ namespace Rz3
 
         string DpiPath
         {
-            get { return Path.Combine(Application.StartupPath, "rz3_dpi.json"); }
+            get { return AppPaths.StateFile("rz3_dpi.json"); }
         }
 
         // DPI and polling are addressed by profile id, so no profile switch is needed.
@@ -2009,7 +2035,7 @@ namespace Rz3
 
         string NamesPath
         {
-            get { return Path.Combine(Application.StartupPath, "rz3_names.json"); }
+            get { return AppPaths.StateFile("rz3_names.json"); }
         }
 
         void LoadProfileSettings() { LoadProfileSettings(++_selectGen); }
@@ -3247,7 +3273,7 @@ namespace Rz3
 
         string RgbConfigPath
         {
-            get { return Path.Combine(Application.StartupPath, "rz3_rgb.json"); }
+            get { return AppPaths.StateFile("rz3_rgb.json"); }
         }
 
         byte SelectedZone()
@@ -3462,12 +3488,17 @@ namespace Rz3
         // Device part of ApplyLighting: writes the zones and reads them back. Thread-agnostic, so
         // the normal mode runs it on the worker while the lab switches run it with the raw device.
         void LightingWriteCore(Rz2.IRzDevice dev, byte slot, byte zoneSel, byte[] payload, byte[] frame,
-            int brightness, out int ok, out int bad, out int confirmed, out string missing)
+            int brightness, int skipZones, out int ok, out int bad, out int confirmed, out string missing)
         {
             ok = 0; bad = 0; confirmed = 0; missing = "";
             foreach (byte z in LightZones)
             {
                 if (zoneSel != 0 && z != zoneSel) continue;
+                // 1.7.0: an LED owned by the battery ramp is not this tab's to write. Writing it here
+                // would wipe the battery colour and force the battery writer to re-assert it - the
+                // "LED fades by itself" pump. The UI already disables these zones; this is the
+                // second line of defence for "All zones".
+                if (BatteryDriver.Owns(skipZones, z)) continue;
                 bool written = payload == null
                     ? dev.CustomFrame(slot, frame)
                     : dev.SetEffect(slot, z, payload);
@@ -3479,11 +3510,18 @@ namespace Rz3
             foreach (byte z in LightZones)
             {
                 if (zoneSel != 0 && z != zoneSel) continue;
+                if (BatteryDriver.Owns(skipZones, z)) continue;
                 byte[] rec = dev.GetEffect(slot, z);
                 bool good = rec != null && (payload == null ? rec[2] == 0x08 : SameEffect(rec, payload));
                 if (good) confirmed++; else missing += " " + ZoneName(z);
                 Thread.Sleep(30);
             }
+        }
+
+        // Zones the battery ramp owns right now (0 when the feature is off).
+        int BatteryOwnedMask()
+        {
+            return (_rgbBattOn != null && _rgbBattOn.Checked) ? (_battZoneMask & 7) : 0;
         }
 
         // UI part of ApplyLighting (UI thread only).
@@ -3524,7 +3562,7 @@ namespace Rz3
             string missing;
             try
             {
-                LightingWriteCore(_dev, slot, zoneSel, payload, frame, brightness, out ok, out bad, out confirmed, out missing);
+                LightingWriteCore(_dev, slot, zoneSel, payload, frame, brightness, BatteryOwnedMask(), out ok, out bad, out confirmed, out missing);
             }
             catch (Exception ex) { MessageBox.Show("Error: " + ex.Message); return; }
             FinishApplyLightingUi(slot, zoneSel, payload, brightness, ok, bad, confirmed, missing);
@@ -3541,9 +3579,10 @@ namespace Rz3
             int brightness = Math.Max(0, Math.Min(100, _bright.Value));
             int ok = 0, bad = 0, confirmed = 0;
             string missing = "";
+            int skip = BatteryOwnedMask();
             DeviceResult r = await RunOnDeviceAsync("apply-lighting", delegate(Rz2.IRzDevice dev)
             {
-                LightingWriteCore(dev, slot, zoneSel, payload, frame, brightness, out ok, out bad, out confirmed, out missing);
+                LightingWriteCore(dev, slot, zoneSel, payload, frame, brightness, skip, out ok, out bad, out confirmed, out missing);
                 return DeviceResult.Success("done");
             });
             if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
@@ -3558,11 +3597,13 @@ namespace Rz3
             byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
             byte zoneSel = SelectedZone();
             int ok = 0, bad = 0;
+            int skip = BatteryOwnedMask();
             DeviceResult r = await RunOnDeviceAsync("apply-preset", delegate(Rz2.IRzDevice dev)
             {
                 foreach (byte z in LightZones)
                 {
                     if (zoneSel != 0 && z != zoneSel) continue;
+                    if (BatteryDriver.Owns(skip, z)) continue;      // battery owns this LED
                     if (dev.SetEffect(slot, z, p.Payload)) ok++; else bad++;
                     if (p.Brightness >= 0) dev.SetBrightness(slot, z, (byte)Math.Min(100, p.Brightness));
                     Thread.Sleep(45);
@@ -3647,7 +3688,7 @@ namespace Rz3
                         SetBattColour(key, d.Color.R, d.Color.G, d.Color.B);
                         _battApplied = "";
                         SaveRgbConfig();
-                        if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick();
+                        if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick(true);
                     }
                 }
             };
@@ -3657,15 +3698,10 @@ namespace Rz3
 
         void SetBattColour(string key, byte r, byte g, byte b)
         {
-            // A real edit writes this profile's own override map (created only on edit, never on
-            // read). BattColoursFor returns a merged copy, so it cannot carry a write.
-            Dictionary<string, byte[]> map;
-            if (!_battByProfile.TryGetValue(_battEditing, out map))
-            {
-                map = new Dictionary<string, byte[]>();
-                _battByProfile[_battEditing] = map;
-            }
-            map[key] = StaticPayload(r, g, b);
+            // 1.7.0: battery colours are MASTER settings - one ramp for every profile. The old
+            // per-profile override map is gone: it let two profiles show the same battery level in
+            // two different colours, which no single tab can explain honestly.
+            _battColours[key] = StaticPayload(r, g, b);
             Button btn = null;
             switch (key)
             {
@@ -3712,40 +3748,77 @@ namespace Rz3
             b.ForeColor = c.GetBrightness() > 0.55f ? Color.Black : Color.White;
         }
 
-        // Both lighting tabs describe the same LEDs, so the note under each one is generated from
-        // the same data: the Battery colours tab says which profile it edits, and the Profile
-        // colour tab says which of its zones are driven by the battery.
+        // 1.7.0: battery colours are MASTER settings. Both lighting tabs describe the same LEDs, so
+        // the notes come from one place and say the same thing: which LEDs the battery owns, and
+        // that the ownership is the same in every profile.
         void UpdateBatteryNotes()
         {
             if (_zoneBattNote == null && _battNote == null) return;
             bool on = _rgbBattOn != null && _rgbBattOn.Checked;
-            if (!on)
-            {
-                if (_battNote != null)
-                    _battNote.Text = "Battery colours are off. Tick \"Enable battery colours\" above to turn them on.";
-                if (_zoneBattNote != null)
-                    _zoneBattNote.Text = "Battery colours are off.";
-                return;
-            }
-            int act = CurrentActiveProfile();
-            string prof = "profile " + _battEditing + " - " + DisplayName(_battEditing) +
-                (act == _battEditing ? "   [active]" : act > 0 ? "   (not active)" : "");
-            int mask = BattMaskFor(_battEditing);
-            string owned = "";
-            if ((mask & 1) != 0) owned += "scroll wheel, ";
-            if ((mask & 2) != 0) owned += "logo, ";
-            if ((mask & 4) != 0) owned += "base light, ";
-            if (owned.Length > 2) owned = owned.Substring(0, owned.Length - 2);
-            string notActive = act > 0 && act != _battEditing
-                ? " The mouse is running profile " + act + " right now, so these colours show once profile " + _battEditing + " is active."
-                : "";
+            int mask = _battZoneMask & 7;
+            string owned = BattOwnedNames(mask);
             if (_battNote != null)
-                _battNote.Text = "Editing " + prof + ". The ticked LEDs and the colours above belong to this profile only." + notActive + "\n" +
-                    (owned.Length > 0 ? "Battery-controlled here: " + owned + "." : "No LED is battery-controlled in this profile.");
-            if (_zoneBattNote != null)
-                _zoneBattNote.Text = owned.Length > 0
-                    ? "Battery-controlled in " + prof + ": " + owned + " - colour comes from the Battery colours tab."
-                    : "One lighting record per profile; presets and Dominant mode live in rz3_rgb.json.";
+            {
+                _battNote.Text = !on
+                    ? "Battery colours are off. Tick \"Enable battery colours\" above to turn them on.\n" +
+                      "Nothing here is applied while the feature is off."
+                    : "Master settings: these colours and the LEDs ticked above apply to EVERY profile - " +
+                      "the mouse uses them whatever onboard profile it is running." +
+                      (owned.Length > 0 ? "\nBattery-controlled LEDs: " + owned + "." : "\nNo LED is ticked, so nothing is applied.");
+            }
+            UpdateZoneOwnershipUi();
+        }
+
+        // One LED can only have one owner. When a zone is battery-controlled, the Profile colour
+        // controls for it would never reach the LED - so they are disabled and say where to go
+        // instead of silently doing nothing. "All zones" stays editable because the other LEDs are
+        // still this profile's.
+        void UpdateZoneOwnershipUi()
+        {
+            if (_zone == null) return;
+            bool on = _rgbBattOn != null && _rgbBattOn.Checked;
+            int mask = _battZoneMask & 7;
+            int sel = _zone.SelectedIndex;
+            byte zone = sel == 1 ? (byte)0x01 : sel == 2 ? (byte)0x04 : sel == 3 ? (byte)0x0A : (byte)0x00;
+            bool all = sel == 0;
+            bool zoneOwned = on && !all && BatteryDriver.Owns(mask, zone);
+            bool anyOwned = on && mask != 0;
+
+            if (_effect != null) _effect.Enabled = !zoneOwned;
+            if (_dir != null) _dir.Enabled = !zoneOwned;
+            if (_effRate != null) _effRate.Enabled = !zoneOwned;
+            if (_bright != null) _bright.Enabled = !zoneOwned;
+            if (_colorBtn != null) _colorBtn.Enabled = !zoneOwned;
+            if (_rgbPreset != null) _rgbPreset.Enabled = !zoneOwned;
+            if (_zoneBattGo != null) _zoneBattGo.Visible = zoneOwned || (all && anyOwned);
+
+            if (_zoneBattNote == null) return;
+            if (!on) _zoneBattNote.Text = "Battery colours are off: every LED follows this profile's stored colour.";
+            else if (zoneOwned)
+                _zoneBattNote.Text = ZonePhrase(zone) + " is controlled by the Battery colours tab (every profile). Change it there.";
+            else if (all && anyOwned)
+                _zoneBattNote.Text = "Battery-controlled LEDs: " + BattOwnedNames(mask) +
+                    " - they are skipped here and follow the Battery colours tab. The rest is this profile's.";
+            else
+                _zoneBattNote.Text = "No LED is battery-controlled: this profile's stored colour drives all three.";
+        }
+
+        static string BattOwnedNames(int mask)
+        {
+            string s = "";
+            if ((mask & 1) != 0) s += "scroll wheel, ";
+            if ((mask & 2) != 0) s += "logo, ";
+            if ((mask & 4) != 0) s += "base light, ";
+            if (s.Length > 2) s = s.Substring(0, s.Length - 2);
+            return s;
+        }
+
+        static string ZonePhrase(byte zone)
+        {
+            return zone == 0x01 ? "The scroll wheel"
+                : zone == 0x04 ? "The logo"
+                : zone == 0x0A ? "The base light"
+                : "This LED";
         }
 
         // The whole tab is driven by the "Enable battery colours" switch: with it off the zone
@@ -3808,11 +3881,11 @@ namespace Rz3
             if (_battZoneWheel.Checked) mask |= 1;
             if (_battZoneLogo.Checked) mask |= 2;
             if (_battZoneBase.Checked) mask |= 4;
-            _battZonesByProfile[_battEditing] = mask;
+            _battZoneMask = mask;      // 1.7.0: one master mask for every profile
             _battApplied = "";
             SaveRgbConfig();
             UpdateBatteryNotes();
-            if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick();
+            if (_rgbBattOn != null && _rgbBattOn.Checked) BatteryColourTick(true);
         }
 
         static int BattZoneBit(byte zone)
@@ -3826,19 +3899,16 @@ namespace Rz3
         // _battByProfile. That silent write used to pollute the store: every profile the app ever
         // looked at was pinned to the then-current default and re-saved into rz3_rgb.json, which is
         // also how "profile 1 doubles as the default" kept leaking into the other profiles.
+        // One MASTER ramp for every profile (1.7.0). The parameter is kept so call sites stay
+        // explicit about where the colour is applied, but it no longer selects a store.
         Dictionary<string, byte[]> BattColoursFor(byte prof)
         {
-            Dictionary<string, byte[]> d = new Dictionary<string, byte[]>(_battColours);
-            Dictionary<string, byte[]> over;
-            if (_battByProfile.TryGetValue(prof, out over))
-                foreach (KeyValuePair<string, byte[]> kv in over) d[kv.Key] = kv.Value;
-            return d;
+            return new Dictionary<string, byte[]>(_battColours);
         }
 
         int BattMaskFor(byte prof)
         {
-            int m;
-            return _battZonesByProfile.TryGetValue(prof, out m) ? (m & 7) : _battZoneMask;
+            return _battZoneMask & 7;
         }
 
         bool BattZoneOwned(byte zone)
@@ -3864,46 +3934,65 @@ namespace Rz3
         // full are only reportable over the cable/dock; through the dongle the level decides.
         // With the gradient on, the colour slides between Low -> Medium -> High instead of
         // jumping at the two thresholds.
+        // Kept as the name the older lab code calls: the decision itself now lives in the pure core
+        // (BatteryColours.Decide), so there is exactly one implementation of "which colour".
         bool BatteryTarget(out string name, out byte[] payload)
         {
             name = "";
             payload = null;
-            int pct = _lastBatt;
-            int st = _lastCharge;
-            Dictionary<string, byte[]> colours = BattColoursFor(_battActive);
-            byte[] low, mid, high;
-            colours.TryGetValue("low", out low);
-            colours.TryGetValue("mid", out mid);
-            colours.TryGetValue("high", out high);
-            if (st == Rz2.RzDevice.ChargeCharging) { name = "charge"; return colours.TryGetValue("charge", out payload); }
-            if (st == Rz2.RzDevice.ChargeFull) { name = "full"; return colours.TryGetValue("full", out payload); }
-            if (pct < 0) return false;
-            int lo = Math.Max(1, Math.Min(_battLowThreshold, _battMidThreshold - 1));
-            int mi = Math.Max(lo + 1, _battMidThreshold);
-            if (!_battGradient)
-            {
-                if (pct <= lo) { name = "low"; payload = low; }
-                else if (pct <= mi) { name = "mid"; payload = mid; }
-                else { name = "high"; payload = high; }
-                return payload != null;
-            }
-            if (pct <= lo) { name = "low"; payload = low; }
-            else if (pct <= mi) { name = "mid"; payload = BlendPayload(low, mid, (pct - lo) / (double)(mi - lo)); }
-            else { name = "high"; payload = BlendPayload(mid, high, (pct - mi) / (double)Math.Max(1, 100 - mi)); }
-            return payload != null;
+            BattInputs inp = new BattInputs();
+            inp.Percent = _lastBatt;
+            inp.Charge = _lastCharge;
+            inp.Link = _lastLink;
+            inp.Profile = _battActive;
+            BattDecision d = BatteryColours.Decide(BuildBattRamp(_battActive), inp);
+            name = BatteryColours.Name(d.Band);
+            payload = d.Payload;
+            return d.Valid;
         }
 
-        bool ApplyBatteryColour(byte[] payload)
+        // The config for one profile, in the shape the decision core wants. Built fresh every call:
+        // a decision must never alias live UI state.
+        BattRamp BuildBattRamp(byte prof)
         {
-            bool ok = true;
-            foreach (byte z in LightZones)
+            Dictionary<string, byte[]> cols = BattColoursFor(prof);
+            BattRamp r = new BattRamp();
+            cols.TryGetValue("low", out r.Low);
+            cols.TryGetValue("mid", out r.Mid);
+            cols.TryGetValue("high", out r.High);
+            cols.TryGetValue("charge", out r.Charging);
+            cols.TryGetValue("full", out r.Full);
+            r.HighFrom = _battMidThreshold;
+            r.MidFrom = _battLowThreshold;
+            r.Smooth = _battGradient;
+            r.Brightness = _battBrightness;
+            r.Zones = BattMaskFor(prof);
+            return r;
+        }
+
+        // The one place battery lighting reaches the device: write the live layer, then read it back
+        // and confirm. A write that does not verify is a failure, never a quiet success.
+        bool WriteBattZone(byte zone, byte[] payload, int brightness)
+        {
+            int br = EffectiveBrightness(brightness);
+            bool ok;
+            try { ok = _dev.SetEffect(RzDevice.LightSlotLive, zone, payload); }
+            catch { ok = false; }
+            if (!ok) return false;
+            bool brOk = true;
+            if (br >= 0)
             {
-                if (!BattZoneOwned(z)) continue;
-                if (!_dev.SetEffect(RzDevice.LightSlotLive, z, payload)) ok = false;
-                if (!_dev.SetBrightness(RzDevice.LightSlotLive, z, (byte)_battBrightness)) ok = false;
-                Thread.Sleep(30);
+                try { brOk = _dev.SetBrightness(RzDevice.LightSlotLive, zone, (byte)br); }
+                catch { brOk = false; }
             }
-            return ok;
+            Thread.Sleep(20);
+            byte[] back = null;
+            int backBr = -1;
+            try { back = _dev.GetEffect(RzDevice.LightSlotLive, zone); } catch { }
+            try { backBr = _dev.GetBrightness(RzDevice.LightSlotLive, zone); } catch { backBr = -1; }
+            // A write that lands on a dark LED is not a success - that is exactly the stuck state
+            // this check exists to catch.
+            return brOk && BatteryDriver.Matches(back, payload) && !BatteryDriver.IsDark(backBr);
         }
 
         // Called from the power timer. Uses the values RefreshBattery already read, so a tick
@@ -3944,12 +4033,6 @@ namespace Rz3
             _battActive = (byte)act;
             Dictionary<byte, RgbState> want = null;
             if (dom) _rgbDesired.TryGetValue((byte)act, out want);
-            byte[] battPayload = null;
-            if (batt)
-            {
-                string bn;
-                BatteryTarget(out bn, out battPayload);
-            }
             // Battery-owned zones are left alone here. Every write to a zone kicks off a brightness
             // step-down in this firmware (measured: 85 -> 42 -> 21 right after a write), so
             // re-sending them on a timer is exactly what made those LEDs pump. Left untouched they
@@ -3988,40 +4071,12 @@ namespace Rz3
             }
         }
 
-        // True when every battery-owned zone already shows `payload` on the live layer. A read
-        // that cannot be answered (asleep / busy) counts as "leave it alone": writing then would
-        // only time out.
-        bool BatteryColourLive(byte[] payload)
-        {
-            foreach (byte z in LightZones)
-            {
-                if (!BattZoneOwned(z)) continue;
-                byte[] live = LiveEffect(z);
-                if (live == null) return true;
-                if (!SameEffect(live, payload)) return false;
-                Thread.Sleep(15);
-            }
-            return true;
-        }
-
-        DateTime _battLiveAt = DateTime.MinValue;
-
-        // The key the tick uses to recognise "already applied": segment name + the blended colour.
-        static string BatteryKey(string name, byte[] payload)
-        {
-            return name + "|" + payload[4].ToString("x2") + payload[5].ToString("x2") + payload[6].ToString("x2");
-        }
-
-        // The wake-restore apply, used by the lab connect path only. Normal mode lets the battery
-        // tick's drift check restore the colour at its own gated pace - an immediate write on
-        // every sleep/reconnect cycle is exactly what faded the battery LED one step at a time.
+        // 1.6.0: the old "already applied" key, the per-tick live check and the drift flag were all
+        // replaced by BatteryDriver (read before write) plus BatteryColours.Decide (pure). What is
+        // left of the old force-apply is this name, because the connect path calls it.
         void ApplyBatteryColourNow()
         {
-            if (_rgbBattOn == null || !_rgbBattOn.Checked) return;
-            string bn;
-            byte[] bp;
-            if (!BatteryTarget(out bn, out bp)) return;
-            if (ApplyBatteryColour(bp)) _battApplied = BatteryKey(bn, bp);
+            BatteryColourTick(true);
         }
 
         // Keeps the charge-state polling in step with the user's "Check every" setting.
@@ -4034,60 +4089,117 @@ namespace Rz3
             if (_worker != null) _worker.BatteryPollSeconds = Math.Max(2, Math.Min(300, _battCheckSec));
         }
 
-        void BatteryColourTick()
+        // The battery tick. Decisions are immediate, every time. Only the DEVICE WRITE is paced, and
+        // only for automatic ones: a user action (Apply now, enabling the feature, editing a colour
+        // or a threshold) passes force = true and can never be swallowed by the pacing - that
+        // exact swallow is what made "Apply now" do nothing for five releases.
+        void BatteryColourTick() { BatteryColourTick(false); }
+
+        void BatteryColourTick(bool force)
         {
-            if (_rgbBattOn == null || !_rgbBattOn.Checked) return;
+            if (_rgbBattOn == null || !_rgbBattOn.Checked) { SetBattStatus("Battery colours are off."); return; }
             if (_lost) return;
             if (_lab && _dev == null) return;
             if (!_lab && (_worker == null || !_worker.Snapshot.Connected)) return;
+            // In normal mode the live records come from the worker's snapshot. Until its first
+            // lighting poll has landed there is nothing to compare against, and reporting "read
+            // failed" at every start would be alarming noise, not information.
+            if (!LiveLightingReady()) { SetBattStatus("Battery colour: waiting for the first LED read."); return; }
+
             // The mouse decides which profile is active; the ramp and the zone selection follow it.
             int act = CurrentActiveProfile();
-            if (act > 0 && act != _battActive)
+            if (act > 0) _battActive = (byte)act;
+
+            BattRamp ramp = BuildBattRamp(_battActive);
+            BattInputs inp = new BattInputs();
+            inp.Percent = _lastBatt;
+            inp.Charge = _lastCharge;
+            inp.Link = _lastLink;
+            inp.Profile = _battActive;
+            inp.PreviousBand = _battBand;
+
+            BattDecision d = BatteryColours.Decide(ramp, inp);
+            if (!d.Valid)
             {
-                _battActive = (byte)act;
-                _battLiveAt = DateTime.MinValue;   // profile changed: apply the new ramp promptly
-            }
-            if (BattMaskFor(_battActive) == 0)
-            {
-                if (_battStatus != null) _battStatus.Text = "No LEDs selected - tick at least one zone above.";
+                // The level can stay unreadable while the mouse is still waking, but a dark LED is
+                // never acceptable: put back the last colour we knew about, at the paced rate.
+                if (_battLastGood != null && OwnedZonesDark())
+                {
+                    BattApplyReport rr = _battDrv.Apply(MakeBattSink(), _battLastGood, force);
+                    SetBattStatus("Battery colour " + _battLastGood.Describe() + " - " + rr.Message +
+                        " (level unreadable: " + d.Reason + ")");
+                    if (!rr.Budget)
+                        LogBattOnce("battery: idle - " + d.Reason + " -> restored " +
+                            _battLastGood.Hex().ToUpperInvariant() + " (" + rr.Message + ")");
+                }
+                else
+                {
+                    SetBattStatus("Battery colour idle: " + d.Reason + ".");
+                    LogBattOnce("battery: idle - " + d.Reason);
+                }
                 return;
             }
-            string name;
-            byte[] payload;
-            if (!BatteryTarget(out name, out payload)) return;
-            string key = BatteryKey(name, payload);
-            // EVERY apply is gated to the user's "check every" pace. The old code applied the new
-            // blended colour immediately whenever the battery % moved, and every write makes this
-            // firmware step the zone brightness down (85 -> 42 -> 21): those extra writes are what
-            // slowly faded the battery LED to dark. One apply per check cycle keeps it steady.
-            if ((DateTime.Now - _battLiveAt).TotalSeconds < Math.Max(2, _battCheckSec)) return;
-            _battLiveAt = DateTime.Now;
-            bool same = key == _battApplied;
-            bool drift = false;
-            // A sleeping mouse comes back with the profile's own colour on the live layer (the
-            // firmware restores it on wake), which silently wipes the battery colour. Inspecting
-            // the LEDs is what makes the colour come back after a wake, but it costs a device
-            // round-trip: it runs at the user's "check every" pace, not on every 2 s tick.
-            // There is deliberately no unconditional periodic re-write here: this firmware steps
-            // the brightness down after every write (85 -> 42 -> 21), so a "re-assert every 60 s"
-            // only made the owned LED pump dim/bright on a minute cycle. BatteryColourLive() above
-            // compares the EFFECT (not the brightness), which is the whole recovery path - a wake
-            // or another RGB program changes the effect, and that is exactly what it detects.
-            if (same)
+            _battBand = d.Band;
+            _battLastGood = d;
+
+            BattApplyReport rep = _battDrv.Apply(MakeBattSink(), d, force);
+            SetBattStatus("Battery colour " + d.Describe() + " - " + rep.Message);
+            // The write gap is an implementation detail of the pacing, not an event the user needs
+            // in the log; the next tick reports the real outcome ("applied" / "already correct").
+            if (!rep.Budget) LogBattOnce(BatteryColours.LogLine(d) + " -> " + rep.Message);
+        }
+
+        BatterySink MakeBattSink()
+        {
+            BatterySink s = new BatterySink();
+            s.ReadEffect = delegate(byte z) { return LiveEffect(z); };
+            s.ReadBrightness = delegate(byte z) { return LiveBrightness(z); };
+            s.WriteZone = delegate(byte z, byte[] p, int br) { return WriteBattZone(z, p, br); };
+            return s;
+        }
+
+        // True when every battery-owned zone is actually off (brightness at the floor).
+        bool OwnedZonesDark()
+        {
+            int mask = _battZoneMask & 7;
+            int owned = 0, dark = 0;
+            foreach (byte z in LightZones)
             {
-                if (BatteryColourLive(payload)) return;
-                drift = true;
+                if (!BatteryDriver.Owns(mask, z)) continue;
+                owned++;
+                if (BatteryDriver.IsDark(LiveBrightness(z))) dark++;
             }
-            if (ApplyBatteryColour(payload))
+            return owned > 0 && dark == owned;
+        }
+
+        void SetBattStatus(string text)
+        {
+            if (_battStatus != null) _battStatus.Text = text;
+        }
+
+        // True once the worker has delivered at least one live LED record. In lab mode the reads go
+        // straight to the device, so there is nothing to wait for.
+        bool LiveLightingReady()
+        {
+            if (_lab) return true;
+            if (_worker == null) return false;
+            DeviceSnapshot s = _worker.Snapshot;
+            if (s == null) return false;
+            foreach (byte z in LightZones)
             {
-                _battApplied = key;
-                _battLiveAt = DateTime.Now;
-                if (_battStatus != null)
-                    _battStatus.Text = "Battery colour " + ColorTranslator.FromHtml("#" +
-                        payload[4].ToString("x2") + payload[5].ToString("x2") + payload[6].ToString("x2")).Name.ToString() +
-                        " (" + name + ", " + (_lastBatt >= 0 ? _lastBatt + "%, " : "") + Rz2.RzDevice.ChargeName(_lastCharge) + ")";
-                if (drift) HostLog("battery colour re-applied (" + name + ", " + _lastBatt + "%)");
+                ZoneLight zl = s.LiveZone(z);
+                if (zl != null && zl.Effect != null && zl.Effect.Length > 0) return true;
             }
+            return false;
+        }
+
+        // One log line per distinct outcome, not one per 2 s tick. The old code logged only drift
+        // repairs, which is exactly why the level-driven applies were invisible for months.
+        void LogBattOnce(string line)
+        {
+            if (line == _battLastLogLine) return;
+            _battLastLogLine = line;
+            HostLog(line);
         }
 
         // Puts the active profile's own stored colour back on the live LEDs of the battery-owned
@@ -4261,12 +4373,9 @@ namespace Rz3
         void ParseBattZones(string val)
         {
             string[] p = val.Split('|');
-            if (p.Length >= 2)
-            {
-                byte prof; int m;
-                if (byte.TryParse(p[0], out prof) && int.TryParse(p[1], out m)) _battZonesByProfile[prof] = m & 7;
-                return;
-            }
+            // BATTZONES=<profile>|<mask> is the pre-1.7 per-profile form: read and ignored, dropped
+            // on the next save. One master mask now.
+            if (p.Length >= 2) return;
             int legacy;
             if (int.TryParse(val, out legacy)) _battZoneMask = legacy & 7;
         }
@@ -4276,21 +4385,9 @@ namespace Rz3
         void ParseBattColour(string val)
         {
             string[] p = val.Split('|');
-            if (p.Length >= 3)
-            {
-                byte prof;
-                if (!byte.TryParse(p[0], out prof)) return;
-                byte[] payload3 = ParseHexBytes(p[2]);
-                if (payload3.Length < 7) return;
-                Dictionary<string, byte[]> map;
-                if (!_battByProfile.TryGetValue(prof, out map))
-                {
-                    map = new Dictionary<string, byte[]>();
-                    _battByProfile[prof] = map;
-                }
-                map[p[1]] = payload3;
-                return;
-            }
+            // BATT=<profile>|<state>|<payload> is the pre-1.7 per-profile form: read and ignored,
+            // dropped on the next save. The master ramp below is the only one that is used.
+            if (p.Length >= 3) return;
             if (p.Length < 2) return;
             byte[] payload = ParseHexBytes(p[1]);
             if (payload.Length < 7) return;
@@ -4377,20 +4474,13 @@ namespace Rz3
                 sb.AppendLine("BATTTHRESH=" + _battMidThreshold + "|" + _battLowThreshold);
                 sb.AppendLine("BATTCHECK=" + _battCheckSec);
                 sb.AppendLine("BATTGRAD=" + (_battGradient ? "1" : "0"));
-                // The default ramp (legacy single-arg BATT= lines) is the fallback for profiles
-                // without their own entry. Every profile that was actually edited - including
-                // profile 1 - is written as its own BATT=<profile>|<state>|... line. Profile 1 no
-                // longer secretly doubles as the default: that conflation made editing profile 1
-                // rewrite the fallback, and lost profile 1's own setting whenever another profile
-                // was saved afterwards.
+                // 1.7.0: ONE master ramp and ONE master zone mask, applied to every profile.
+                // Older builds wrote BATT=<profile>|<state>|... and BATTZONES=<profile>|<mask>
+                // lines; those are still read for compatibility but ignored, and saving this file
+                // drops them - a single master is the only thing the tabs can explain.
                 foreach (KeyValuePair<string, byte[]> kv in _battColours)
                     sb.AppendLine("BATT=" + kv.Key + "|" + HexBytes(kv.Value));
-                foreach (KeyValuePair<byte, Dictionary<string, byte[]>> pk in _battByProfile)
-                    foreach (KeyValuePair<string, byte[]> kv in pk.Value)
-                        sb.AppendLine("BATT=" + pk.Key + "|" + kv.Key + "|" + HexBytes(kv.Value));
-                sb.AppendLine("BATTZONES=" + _battZoneMask);
-                foreach (KeyValuePair<byte, int> zk in _battZonesByProfile)
-                    sb.AppendLine("BATTZONES=" + zk.Key + "|" + zk.Value);
+                sb.AppendLine("BATTZONES=" + (_battZoneMask & 7));
                 File.WriteAllText(RgbConfigPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -4492,6 +4582,161 @@ namespace Rz3
             return sb.ToString();
         }
 
+        // --battdiag: a read-only report of what the feature would do at every level, plus what the
+        // device actually shows right now. Never writes to the device, never touches the config -
+        // the old --battcolortest wrote both, which is how it kept "proving" a broken feature.
+        public string BatteryDiag()
+        {
+            // Stop the timers first: otherwise the running app's own tick applies a colour while the
+            // report is being built, and "read-only" would be a lie.
+            try { if (_battTimer != null) _battTimer.Stop(); } catch { }
+            try { if (_pwTimer != null) _pwTimer.Stop(); } catch { }
+            try { if (_rgbTimer != null) _rgbTimer.Stop(); } catch { }
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("config: on=" + (_rgbBattOn != null && _rgbBattOn.Checked) +
+                " editing=" + _battEditing + " active=" + _battActive +
+                " edges(high/mid)=" + _battMidThreshold + "/" + _battLowThreshold +
+                " smooth=" + _battGradient + " bright=" + _battBrightness +
+                " zones=" + BattMaskFor(_battActive));
+            sb.AppendLine("live  : pct=" + _lastBatt + " charge=" + Rz2.RzDevice.ChargeName(_lastCharge) +
+                " link=" + Rz2.RzDevice.LinkName(_lastLink) +
+                " cap(07/82)=" + _capBatt);
+            sb.AppendLine();
+            sb.AppendLine("pct  band       rgb       bright blend");
+            BattRamp ramp = BuildBattRamp(_battActive);
+            for (int pct = 100; pct >= 0; pct -= 5)
+            {
+                BattInputs inp = new BattInputs();
+                inp.Percent = pct;
+                inp.Charge = Rz2.RzDevice.ChargeOnBattery;
+                inp.PreviousBand = BattBand.None;
+                BattDecision d = BatteryColours.Decide(ramp, inp);
+                sb.AppendLine(string.Format("{0,-4} {1,-10} {2,-9} {3,-6} {4}",
+                    pct, BatteryColours.Name(d.Band), d.Hex(), d.Brightness, d.Transition ? "yes" : ""));
+            }
+            sb.AppendLine();
+            BattInputs now = new BattInputs();
+            now.Percent = _lastBatt;
+            now.Charge = _lastCharge;
+            now.Link = _lastLink;
+            now.Profile = _battActive;
+            now.PreviousBand = _battBand;
+            BattDecision want = BatteryColours.Decide(ramp, now);
+            sb.AppendLine("want  : " + want.Describe());
+            foreach (byte z in LightZones)
+            {
+                byte[] live = LiveEffect(z);
+                int br = LiveBrightness(z);
+                sb.AppendLine("zone " + ZoneName(z) + " live=" +
+                    (live == null ? "null (unreadable)" : HexBytes(live)) +
+                    " bright=" + br + (BatteryDriver.IsDark(br) ? " (DARK)" : "") +
+                    " owned=" + BattZoneOwned(z) +
+                    " matches=" + (live == null || !want.Valid ? "?" : BatteryDriver.Matches(live, want.Payload).ToString()));
+            }
+            return sb.ToString();
+        }
+
+        // --battcolortest2: the level sweep through the REAL apply path. For every step it forces a
+        // decision, writes it, reads the LED back and checks that the LED shows what was decided.
+        // No gate is reset to make this pass - the force flag is the production "Apply now" path, so
+        // a failure here is a failure of the feature, not of the test's timing.
+        public string BatteryColourTest2()
+        {
+            StringBuilder sb = new StringBuilder();
+            if (_dev == null) return "no device\r\n";
+            try { if (_battTimer != null) _battTimer.Stop(); } catch { }
+            try { if (_pwTimer != null) _pwTimer.Stop(); } catch { }
+            try { if (_rgbTimer != null) _rgbTimer.Stop(); } catch { }
+
+            int act = -1;
+            try { act = _dev.ActiveProfile(); } catch { }
+            byte[] storedLogo = null;
+            try { storedLogo = _dev.GetEffect((byte)act, 0x04); } catch { }
+
+            sb.AppendLine("active=" + act + " battery=" + _lastBatt + "% state=" +
+                Rz2.RzDevice.ChargeName(_lastCharge) + " link=" + Rz2.RzDevice.LinkName(_lastLink));
+            sb.AppendLine("config edges(high/mid)=" + _battMidThreshold + "/" + _battLowThreshold +
+                " smooth=" + _battGradient + " zones=" + BattMaskFor((byte)act) +
+                " bright=" + _battBrightness);
+            sb.AppendLine("note: this test changes the LIVE layer only and puts the stored colour back");
+
+            int[] levels = new int[] { 100, 95, 90, 85, 80, 75, 70, 65, 60, 55, 50, 45 };
+            string prev = "";
+            int changed = 0;
+            int okCount = 0;
+            sb.AppendLine();
+            sb.AppendLine("pct  band       wanted    live      ok");
+            try
+            {
+                foreach (int pct in levels)
+                {
+                    _lastBatt = pct;
+                    _lastCharge = Rz2.RzDevice.ChargeOnBattery;
+                    _battBand = BattBand.None;
+                    _battDrv.ResetGap();
+                    BatteryColourTick(true);
+                    byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
+
+                    BattRamp ramp = BuildBattRamp((byte)act);
+                    BattInputs inp = new BattInputs();
+                    inp.Percent = pct;
+                    inp.Charge = Rz2.RzDevice.ChargeOnBattery;
+                    inp.Profile = (byte)act;
+                    BattDecision want = BatteryColours.Decide(ramp, inp);
+
+                    string liveHex = live == null ? "unreadable"
+                        : live[6].ToString("x2") + live[7].ToString("x2") + live[8].ToString("x2");
+                    bool ok = live != null && want.Valid && BatteryDriver.Matches(live, want.Payload);
+                    if (ok) okCount++;
+                    if (ok && prev.Length > 0 && prev != liveHex) changed++;
+                    prev = liveHex;
+                    sb.AppendLine(string.Format("{0,-4} {1,-10} {2,-9} {3,-9} {4}",
+                        pct, BatteryColours.Name(want.Band), want.Hex(), liveHex, ok ? "yes" : "NO"));
+                }
+
+                // 1.7.1: simulate the post-sleep state - the record is intact but the zone is off -
+                // and prove the writer brings it back instead of calling it "already correct".
+                try
+                {
+                    _dev.SetBrightness(RzDevice.LightSlotLive, 0x04, 0);
+                    Thread.Sleep(120);
+                    int before = _dev.GetBrightness(RzDevice.LightSlotLive, 0x04);
+                    _battDrv.ResetGap();
+                    BatteryColourTick(true);
+                    Thread.Sleep(150);
+                    int after = _dev.GetBrightness(RzDevice.LightSlotLive, 0x04);
+                    sb.AppendLine();
+                    sb.AppendLine("darkRepair: brightness before=" + before + " after=" + after +
+                        " ok=" + (before >= 0 && before <= BatteryDriver.DarkFloor &&
+                                  after >= 0 && after > BatteryDriver.DarkFloor));
+                }
+                catch (Exception ex) { sb.AppendLine("darkRepair failed: " + ex.Message); }
+            }
+            finally
+            {
+                // Put the profile's own colour back on the live layer, so the mouse is not left on a
+                // simulated level until the next state change.
+                try
+                {
+                    if (storedLogo != null && storedLogo.Length >= 9)
+                    {
+                        byte[] pl = new byte[7];
+                        pl[0] = storedLogo[2]; pl[1] = storedLogo[3]; pl[2] = storedLogo[4];
+                        pl[3] = storedLogo[5]; pl[4] = storedLogo[6]; pl[5] = storedLogo[7]; pl[6] = storedLogo[8];
+                        _dev.SetEffect(RzDevice.LightSlotLive, 0x04, pl);
+                    }
+                }
+                catch { }
+            }
+
+            sb.AppendLine();
+            sb.AppendLine("levels=" + levels.Length + " readBackOk=" + okCount + " visibleChanges=" + changed);
+            sb.AppendLine("(8-step bands over this range expect 4-6 visible changes; 0 means the user " +
+                "would still see a fixed colour)");
+            return sb.ToString();
+        }
+
         // Headless proof for the battery colours: simulate every charge state, check the live
         // LEDs follow the ramp, check the profile's stored record is untouched, then switch the
         // feature off and check the stored colour comes back.
@@ -4536,7 +4781,8 @@ namespace Rz3
             SetBattZonesForTest(false, true, false);
             _lastBatt = 80;
             _lastCharge = Rz2.RzDevice.ChargeOnBattery;
-            BatteryColourTick();
+            _battBand = BattBand.None;
+            BatteryColourTick(true);
             Thread.Sleep(120);
             byte[] logoLive = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
             byte[] wheelLive = _dev.GetEffect(RzDevice.LightSlotLive, 0x01);
@@ -4564,7 +4810,7 @@ namespace Rz3
             _dev.SetEffect(RzDevice.LightSlotLive, 0x04, storedLogoPayload);   // "wake restore"
             Thread.Sleep(120);
             byte[] wiped = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
-            BatteryColourTick();
+            BatteryColourTick(true);
             Thread.Sleep(120);
             byte[] healed = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
             bool repairedOk = wiped != null && scopeWant != null && !SameEffect(wiped, scopeWant) && SameEffect(healed, scopeWant);
@@ -4606,10 +4852,12 @@ namespace Rz3
             _battGrad.Checked = false;
             _rgbLoading = false;
             _battGradient = false;
+            // 1.6.0 band model: "Low from 20" means 20 is the first Medium point, so the pure low
+            // colour is everything below it.
             string discrete40 = GradientStep(40, sb);
-            string discrete20 = GradientStep(20, sb);
+            string discrete20 = GradientStep(15, sb);
             bool dOk = discrete40 == "ff-b0-00" && discrete20 == "ff-00-00";
-            sb.AppendLine("discrete 40%=" + discrete40 + " 20%=" + discrete20 + " ok=" + dOk);
+            sb.AppendLine("discrete 40%=" + discrete40 + " 15%=" + discrete20 + " ok=" + dOk);
 
             bool storedKept = true;
             for (int i = 0; i < LightZones.Length; i++)
@@ -4694,18 +4942,20 @@ namespace Rz3
             _battZoneLogo.Checked = logo;
             _battZoneBase.Checked = baselight;
             _rgbLoading = false;
-            _battZonesByProfile[_battEditing] = (wheel ? 1 : 0) | (logo ? 2 : 0) | (baselight ? 4 : 0);
+            _battZoneMask = (wheel ? 1 : 0) | (logo ? 2 : 0) | (baselight ? 4 : 0);
             _battApplied = "";
         }
 
         // One battery level through the real tick, then the live logo colour as "rr-gg-bb".
+        // 1.6.0: the tick is forced here - the pacing belongs to automatic writes only, and a test
+        // that has to reset a timestamp to make the feature run is a test of the timestamp.
         string GradientStep(int pct, StringBuilder sb)
         {
             _lastBatt = pct;
             _lastCharge = Rz2.RzDevice.ChargeOnBattery;
-            _battApplied = "";
-            _battLiveAt = DateTime.MinValue;   // 1.4 gate: this helper explicitly asks for an apply now
-            BatteryColourTick();
+            _battBand = BattBand.None;
+            _battDrv.ResetGap();
+            BatteryColourTick(true);
             Thread.Sleep(100);
             byte[] live = _dev.GetEffect(RzDevice.LightSlotLive, 0x04);
             if (live == null) return "null";
@@ -5258,7 +5508,7 @@ namespace Rz3
         // =====================================================================================
         string RateCalPath
         {
-            get { return Path.Combine(Application.StartupPath, "rz3_rate_cal.json"); }
+            get { return AppPaths.StateFile("rz3_rate_cal.json"); }
         }
 
         void LoadRateCal()
@@ -5425,13 +5675,13 @@ namespace Rz3
         void LoadHostTable()
         {
             _hostTable.Clear();
-            try { HostStore.Load(Application.StartupPath, _hostTable, out _hostEnabled); }
+            try { HostStore.Load(AppPaths.Folder, _hostTable, out _hostEnabled); }
             catch { }
         }
 
         void SaveHostTable()
         {
-            try { HostStore.Save(Application.StartupPath, _hostTable, _hostEnabled); }
+            try { HostStore.Save(AppPaths.Folder, _hostTable, _hostEnabled); }
             catch { }
         }
 
@@ -5478,7 +5728,7 @@ namespace Rz3
             {
                 Dictionary<byte, HostAction[]> disk = new Dictionary<byte, HostAction[]>();
                 bool en;
-                if (!HostStore.Load(Application.StartupPath, disk, out en)) return false;
+                if (!HostStore.Load(AppPaths.Folder, disk, out en)) return false;
                 foreach (KeyValuePair<byte, HostAction[]> kv in snapshot)
                 {
                     HostAction[] a;
@@ -5554,7 +5804,7 @@ namespace Rz3
             string line = DateTime.Now.ToString("HH:mm:ss") + "  " + s;
             try
             {
-                string path = Path.Combine(Application.StartupPath, "rz3_host.log");
+                string path = AppPaths.StateFile("rz3_host.log");
                 FileInfo fi = new FileInfo(path);
                 if (fi.Exists && fi.Length > 262144) File.Delete(path);
                 File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
@@ -6104,7 +6354,7 @@ namespace Rz3
 
         string PowerPolicyPath
         {
-            get { return Path.Combine(Application.StartupPath, "rz3_power.json"); }
+            get { return AppPaths.StateFile("rz3_power.json"); }
         }
 
         void LoadPowerPolicy()
@@ -6614,18 +6864,20 @@ namespace Rz3
         }
 
         // Power policy writes brightness only (never the effect record), so Dominant mode - which
-        // compares effect records - does not fight the dimming. Slot is the active profile.
+        // compares effect records - does not fight the dimming.
+        // 1.6.0: it writes the LIVE layer, not the profile record. Writing the stored slot makes
+        // this firmware re-apply the whole profile (battery-owned zones included, at their stored
+        // brightness), which is what silently wiped the battery colour and fed the brightness
+        // step-down. A display policy has no business editing what the profile stores.
         void SetAllBrightness(byte percent)
         {
-            int act = CurrentActiveProfile();
-            byte slot = act > 0 ? (byte)act : _profile;
             bool batt = _rgbBattOn != null && _rgbBattOn.Checked;
             foreach (byte z in LightZones)
             {
                 // The battery-colour zones carry their own brightness; dimming them here would
                 // fight the ramp every time the power policy runs.
                 if (batt && BattZoneOwned(z)) continue;
-                try { _dev.SetBrightness(slot, z, percent); } catch { }
+                try { _dev.SetBrightness(RzDevice.LightSlotLive, z, percent); } catch { }
                 Thread.Sleep(30);
             }
         }
@@ -6786,7 +7038,7 @@ namespace Rz3
             }));
             erow2.Controls.Add(MkButton("Show log file", delegate
             {
-                try { System.Diagnostics.Process.Start("notepad.exe", Path.Combine(Application.StartupPath, "rz3_host.log")); }
+                try { System.Diagnostics.Process.Start("notepad.exe", AppPaths.StateFile("rz3_host.log")); }
                 catch { }
             }));
             t.Controls.Add(erow2, 0, HostTrigger.Count + 2);
@@ -6968,9 +7220,16 @@ namespace Rz3
         // (token type 736 instead of 748), and HKCU\...\Run writes fail with SecurityException.
         // The same binary copied under %LOCALAPPDATA% writes fine, so copying the program to a
         // normal user location fixes autostart, the tray icon and host actions at once.
+        // Where "Install to %LOCALAPPDATA%" puts the program: the same per-version layout the
+        // installer uses. The user state is NOT here - it lives in AppPaths.Folder, shared by every
+        // version, so a copy installed from here reads the settings the other copies already use.
         public static string InstallDir
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Rz3"); }
+            get
+            {
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Programs", "Rz3", VersionInfo.Version);
+            }
         }
 
         public static bool RunningFromInstallDir()
@@ -6978,8 +7237,17 @@ namespace Rz3
             try
             {
                 string here = Path.GetFullPath(Application.StartupPath).TrimEnd('\\');
-                string there = Path.GetFullPath(InstallDir).TrimEnd('\\');
-                return string.Equals(here, there, StringComparison.OrdinalIgnoreCase);
+                string root = Path.GetFullPath(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Programs", "Rz3")).TrimEnd('\\');
+                if (here.Length >= root.Length &&
+                    string.Equals(here.Substring(0, root.Length), root, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                // Pre-1.5 builds put the whole program into the shared data folder; a copy living
+                // there is still a normal user location.
+                string legacy = Path.GetFullPath(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Rz3")).TrimEnd('\\');
+                return string.Equals(here, legacy, StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
         }
@@ -6993,8 +7261,8 @@ namespace Rz3
                 Directory.CreateDirectory(target);
                 log.AppendLine("target: " + target);
 
-                // Copy the program (it is a single self-contained exe) plus every side file that
-                // holds user state, so the move does not lose profiles, names or actions.
+                // Copy the program (a single self-contained exe) and its icon. The user state is not
+                // part of this folder any more (see AppPaths), so there is nothing else to carry.
                 File.Copy(Application.ExecutablePath, Path.Combine(target, "Rz3.exe"), true);
                 log.AppendLine("copied: Rz3.exe");
                 // Rz3.ico is not user state but part of the program: AppIcon() reads it from the
@@ -7007,17 +7275,10 @@ namespace Rz3
                     File.Copy(ico, Path.Combine(target, "Rz3.ico"), true);
                     log.AppendLine("copied: Rz3.ico");
                 }
-                string[] state = new string[] {
-                    "rz3_host.json", "rz3_names.json", "rz3_dpi.json", "rz3_ui.json",
-                    "rz3_rate_cal.json", "rz3_power.json", "map_template.json"
-                };
-                foreach (string name in state)
-                {
-                    string src = Path.Combine(Application.StartupPath, name);
-                    if (!File.Exists(src)) continue;
-                    File.Copy(src, Path.Combine(target, name), true);
-                    log.AppendLine("copied: " + name);
-                }
+                // The settings are NOT copied: since 1.5.0 they live in one shared folder that every
+                // version reads. Copying them here would fork the state and the two copies would
+                // drift apart.
+                log.AppendLine("settings: " + AppPaths.Folder + " (shared, not copied)");
 
                 // A Start-menu shortcut, and point autostart at the installed copy.
                 string linkPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Rz3.lnk");
@@ -7642,6 +7903,16 @@ namespace Rz3
         }
 
         // Logic self test: pure parsing / mapping / persistence, no device and no key injection.
+        // Test helper for the battery decision core: one input set, nothing carried over.
+        static BattInputs BattIn(int pct, int charge, BattBand prev)
+        {
+            BattInputs x = new BattInputs();
+            x.Percent = pct;
+            x.Charge = charge;
+            x.PreviousBand = prev;
+            return x;
+        }
+
         public string LogicTest()
         {
             StringBuilder sb = new StringBuilder();
@@ -7828,56 +8099,57 @@ namespace Rz3
             check("assembly version matches the source constant",
                 av.Length == 0 || av == VersionInfo.Version);
 
-            // Battery colours are per profile: a profile's ramp must not leak into another one, and
-            // a profile that defines only some states inherits the rest from the default ramp.
+            // 1.7.0: battery colours are MASTER settings - one ramp and one LED mask for every
+            // profile. The old per-profile store is gone; its config lines are still read and
+            // ignored, so an old file cannot resurrect two different colours for one battery level.
             _battColours.Clear();
             _battByProfile.Clear();
             _battZonesByProfile.Clear();
             InitBattColourDefaults();
             ParseBattColour("high|01-00-00-01-11-22-33");
-            ParseBattColour("2|high|01-00-00-01-aa-bb-cc");
+            ParseBattColour("2|high|01-00-00-01-aa-bb-cc");   // legacy per-profile: ignored
             ParseBattZones("2");
-            ParseBattZones("3|1");
-            check("battery ramp: legacy line is the default", BattColoursFor(1)["high"][4] == 0x11 && BattColoursFor(4)["high"][4] == 0x11);
-            check("battery ramp: per-profile override is isolated", BattColoursFor(2)["high"][4] == 0xAA && BattColoursFor(1)["high"][4] == 0x11);
-            check("battery ramp: missing states inherit the default", BattColoursFor(2)["low"][4] == 0xFF);
-            check("battery zones: per profile override", BattMaskFor(3) == 1 && BattMaskFor(2) == 2);
-            check("battery ramp: reading a profile does not pollute the store", !_battByProfile.ContainsKey(4));
+            ParseBattZones("3|1");                             // legacy per-profile: ignored
+            check("battery ramp: the master line is what every profile sees",
+                BattColoursFor(1)["high"][4] == 0x11 && BattColoursFor(2)["high"][4] == 0x11 &&
+                BattColoursFor(4)["high"][4] == 0x11);
+            check("battery ramp: a legacy per-profile line is ignored", BattColoursFor(2)["high"][4] != 0xAA);
+            check("battery ramp: states outside the master ramp use the built-in default",
+                BattColoursFor(2)["low"][4] == 0xFF);
+            check("battery zones: one master mask for every profile",
+                BattMaskFor(1) == 2 && BattMaskFor(2) == 2 && BattMaskFor(3) == 2 && BattMaskFor(4) == 2);
+            check("battery zones: a legacy per-profile mask is ignored", BattMaskFor(3) != 1);
+            check("battery ramp: reading a profile does not pollute a store", !_battByProfile.ContainsKey(4));
             _battColours.Clear();
             _battByProfile.Clear();
             _battZonesByProfile.Clear();
             InitBattColourDefaults();
             _battZoneMask = 7;
 
-            // The reported "cycling loses my battery setting" bug: profile 1 and profile 3 must keep
-            // independent zone masks AND colours across a save/reload round trip. Before the fix,
-            // profile 1's mask was written as the DEFAULT (BATTZONES=2), profile 1's own entry was
-            // never stored, and reading a profile planted a per-profile colour entry - so cycling
-            // profiles mixed the two up and dropped the "off" mask of profile 3.
-            // The round trip writes the real rz3_rgb.json, so it snapshots and restores that file
-            // around itself: a headless run (e.g. --logictest on the installed exe) must never
-            // clobber the user's config.
+            // The master ramp and the master mask must survive a save/load, and saving must not
+            // write per-profile lines any more. The round trip writes the real rz3_rgb.json, so it
+            // snapshots and restores that file around itself: a headless run (e.g. --logictest on
+            // the installed exe) must never clobber the user's config.
             string rgbCfg = RgbConfigPath;
             string rgbSnap = null;
             if (File.Exists(rgbCfg)) rgbSnap = File.ReadAllText(rgbCfg);
             try
             {
-                _battZonesByProfile[1] = 2;                               // profile 1 -> logo only
-                _battZonesByProfile[3] = 0;                               // profile 3 -> off
-                Dictionary<string, byte[]> p1 = new Dictionary<string, byte[]>();
-                p1["high"] = StaticPayload(0x10, 0x20, 0x30);
-                _battByProfile[1] = p1;
+                _battColours["high"] = StaticPayload(0x10, 0x20, 0x30);
+                _battZoneMask = 2;
                 SaveRgbConfig();
-                _battZonesByProfile.Clear();
-                _battByProfile.Clear();
+                string saved = File.ReadAllText(rgbCfg);
+                check("battery config: saving writes the master lines",
+                    saved.IndexOf("BATT=high|01-00-00-01-10-20-30") >= 0 &&
+                    saved.IndexOf("BATTZONES=2") >= 0);
+                check("battery config: saving writes no per-profile battery lines",
+                    saved.IndexOf("BATTZONES=1|") < 0 && saved.IndexOf("BATTZONES=3|") < 0);
                 _battColours.Clear();
                 _battZoneMask = 0;
                 LoadRgbConfig();
-                check("battery zones: save/load keeps profile1=logo and profile3=off",
-                    BattMaskFor(1) == 2 && BattMaskFor(3) == 0);
-                check("battery zones: untouched profile inherits the true default, not profile 1's mask",
-                    BattMaskFor(2) == 7);
-                check("battery ramp: save/load keeps the profile1 colour override",
+                check("battery config: save/load keeps the master mask for every profile",
+                    BattMaskFor(1) == 2 && BattMaskFor(3) == 2);
+                check("battery config: save/load keeps the master ramp",
                     BattColoursFor(1)["high"][4] == 0x10);
             }
             finally
@@ -7913,6 +8185,8 @@ namespace Rz3
                         w.Snapshot.Charge == Rz2.RzDevice.ChargeOnBattery &&
                         w.Snapshot.ActiveProfile == 2 && w.Snapshot.ProfileIds.Length == 3 &&
                         w.Snapshot.MaxBrightnessOnBattery == 85 && fake.IsOpen);
+                    check("worker: connect fills the serial number from 00/82 (S/n in footer)",
+                        w.Snapshot.Serial == "PM2511H33700120");
 
                     List<string> order = new List<string>();
                     var ta = w.Post(new DelegateCommand("first", delegate(DeviceContext cx, DeviceSnapshot s)
@@ -8027,6 +8301,326 @@ namespace Rz3
                 {
                     w2.Dispose();
                 }
+            }
+
+            // -----------------------------------------------------------------------------
+            // 1.5.0: the shared state folder, and the one-time migration out of an older layout.
+            // -----------------------------------------------------------------------------
+            {
+                string baseDir = Path.Combine(Application.StartupPath, "rz3_paths_test");
+                try
+                {
+                    string legacy = Path.Combine(baseDir, "legacy");
+                    string target = Path.Combine(baseDir, "target");
+                    Directory.CreateDirectory(legacy);
+                    Directory.CreateDirectory(target);
+                    File.WriteAllText(Path.Combine(legacy, "rz3_host.json"), "# written by an older version");
+                    File.WriteAllText(Path.Combine(legacy, "rz3_power.json"), "DimOnBattery=0");
+                    File.WriteAllText(Path.Combine(target, "rz3_power.json"), "DimOnBattery=1");
+                    File.WriteAllText(Path.Combine(legacy, "not_our_file.txt"), "ignore me");
+
+                    List<string> sources = new List<string>();
+                    sources.Add(legacy);
+                    string report = AppPaths.MigrateInto(target, sources);
+
+                    check("migration copies state the shared folder does not have yet",
+                        File.Exists(Path.Combine(target, "rz3_host.json")) &&
+                        File.ReadAllText(Path.Combine(target, "rz3_host.json")).IndexOf("older version") >= 0);
+                    check("migration never overwrites a file that is already there",
+                        File.ReadAllText(Path.Combine(target, "rz3_power.json")) == "DimOnBattery=1");
+                    check("migration ignores files that are not Rz3 state",
+                        !File.Exists(Path.Combine(target, "not_our_file.txt")));
+                    check("migration reports what it moved and what it skipped",
+                        report.IndexOf("rz3_host.json") >= 0 && report.IndexOf("rz3_power.json") < 0);
+                    check("migration is idempotent", AppPaths.MigrateInto(target, sources) == "");
+                }
+                catch (Exception ex)
+                {
+                    fail++;
+                    sb.AppendLine("FAIL shared-state migration: " + ex.Message);
+                }
+                finally
+                {
+                    try { Directory.Delete(baseDir, true); } catch { }
+                }
+
+                try
+                {
+                    string dataFile = Path.GetFullPath(AppPaths.StateFile("rz3_ui.json"));
+                    string folder = Path.GetFullPath(AppPaths.Folder).TrimEnd('\\');
+                    check("state files resolve inside the shared folder",
+                        Directory.Exists(folder) &&
+                        string.Equals(Path.GetDirectoryName(dataFile).TrimEnd('\\'), folder,
+                            StringComparison.OrdinalIgnoreCase));
+                }
+                catch (Exception ex)
+                {
+                    fail++;
+                    sb.AppendLine("FAIL state folder resolution: " + ex.Message);
+                }
+
+                // --datadir must not be mistaken for a switch, wherever it sits on the command line.
+                string[] stripped = Program.WithoutDataDir(new string[] { "--datadir", @"C:\tmp\x", "--logictest" });
+                check("--datadir <folder> is stripped from the switch dispatch",
+                    stripped.Length == 1 && stripped[0] == "--logictest");
+                stripped = Program.WithoutDataDir(new string[] { "--logictest", "--datadir=C:\\tmp\\x" });
+                check("--datadir=<folder> is stripped too",
+                    stripped.Length == 1 && stripped[0] == "--logictest");
+            }
+
+            // -----------------------------------------------------------------------------
+            // 1.6.0 B0: the battery-colour decision core. Pure function, no device, no clock -
+            // so the whole 0..100 range can be pinned here instead of inside a gated timer.
+            // -----------------------------------------------------------------------------
+            {
+                BattRamp ramp = new BattRamp();
+                ramp.Low = BattRamp.Colour(0xC8, 0x00, 0x00);
+                ramp.Mid = BattRamp.Colour(0xC8, 0xC8, 0x00);
+                ramp.High = BattRamp.Colour(0x14, 0xFF, 0x00);
+                ramp.Charging = BattRamp.Colour(0x00, 0x00, 0xFF);
+                ramp.Full = BattRamp.Colour(0x00, 0xFF, 0xFF);
+                ramp.HighFrom = 70;
+                ramp.MidFrom = 50;
+
+                int batt = Rz2.RzDevice.ChargeOnBattery;
+
+                BattDecision d = BatteryColours.Decide(ramp, BattIn(100, batt, BattBand.None));
+                check("battery: 100% is the high band at its pure colour",
+                    d.Valid && d.Band == BattBand.High && d.Hex() == "14ff00" && !d.Transition);
+
+                BattDecision d90 = BatteryColours.Decide(ramp, BattIn(90, batt, BattBand.None));
+                BattDecision d80 = BatteryColours.Decide(ramp, BattIn(80, batt, BattBand.None));
+                BattDecision d100 = d;
+                check("battery: 90% is a distinct, visible step below the pure high colour",
+                    d90.Valid && d90.Band == BattBand.High && d90.Hex() != "14ff00" && !d90.SameTarget(d100));
+                BattDecision d78 = BatteryColours.Decide(ramp, BattIn(78, batt, BattBand.None));
+                check("battery: inside one step the colour is stable (80% == 78%)",
+                    d80.Valid && d78.Valid && d80.SameTarget(d78));
+
+                // The whole point of the rewrite: a few battery percent must move a channel by a
+                // visible amount. The old continuous ramp moved 2-4 units per percent.
+                int step = Math.Abs(d90.Payload[4] - d80.Payload[4]) + Math.Abs(d90.Payload[5] - d80.Payload[5]);
+                check("battery: one step is visible (>= 12 channel units)", step >= 12);
+
+                d = BatteryColours.Decide(ramp, BattIn(70, batt, BattBand.None));
+                check("battery: the boundary is continuous - 70% is high band with the mid shade",
+                    d.Valid && d.Band == BattBand.High && d.Hex() == "c8c800");
+
+                d = BatteryColours.Decide(ramp, BattIn(69, batt, BattBand.None));
+                check("battery: the mid band starts at the mid shade",
+                    d.Valid && d.Band == BattBand.Mid && d.Hex() == "c8c800");
+                d = BatteryColours.Decide(ramp, BattIn(60, batt, BattBand.None));
+                check("battery: the mid band steps between low and mid",
+                    d.Valid && d.Band == BattBand.Mid && d.Transition &&
+                    d.Payload[5] > 0x00 && d.Payload[5] < 0xC8);
+
+                d = BatteryColours.Decide(ramp, BattIn(50, batt, BattBand.None));
+                check("battery: 50% is mid band with the low shade",
+                    d.Valid && d.Band == BattBand.Mid && d.Hex() == "c80000");
+                d = BatteryColours.Decide(ramp, BattIn(40, batt, BattBand.None));
+                check("battery: the low band is flat",
+                    d.Valid && d.Band == BattBand.Low && d.Hex() == "c80000" && !d.Transition);
+
+                // Charging and full are decided without a percentage - the one asymmetry of the old
+                // code that was right, now stated explicitly.
+                d = BatteryColours.Decide(ramp, BattIn(-1, Rz2.RzDevice.ChargeCharging, BattBand.None));
+                check("battery: charging is reported even with an unknown percentage",
+                    d.Valid && d.Band == BattBand.Charging && d.Hex() == "0000ff");
+                d = BatteryColours.Decide(ramp, BattIn(-1, Rz2.RzDevice.ChargeFull, BattBand.None));
+                check("battery: full is reported even with an unknown percentage",
+                    d.Valid && d.Band == BattBand.Full && d.Hex() == "00ffff");
+
+                d = BatteryColours.Decide(ramp, BattIn(-1, batt, BattBand.None));
+                check("battery: an unknown percentage is idle with a reason, not a guess",
+                    !d.Valid && d.Reason == BatteryColours.ReasonPercentUnknown &&
+                    d.Describe().IndexOf("percent unknown") >= 0);
+
+                BattRamp noZones = ramp.Clone();
+                noZones.Zones = 0;
+                d = BatteryColours.Decide(noZones, BattIn(90, batt, BattBand.None));
+                check("battery: no owned zone is idle with a reason",
+                    !d.Valid && d.Reason == BatteryColours.ReasonNoZones);
+
+                // Hysteresis: one point of slack at the boundary, so jitter cannot repaint.
+                d = BatteryColours.Decide(ramp, BattIn(69, batt, BattBand.High));
+                check("battery: hysteresis keeps the high band one point below its boundary",
+                    d.Valid && d.Band == BattBand.High);
+                d = BatteryColours.Decide(ramp, BattIn(68, batt, BattBand.High));
+                check("battery: hysteresis lets go two points below the boundary",
+                    d.Valid && d.Band == BattBand.Mid);
+                d = BatteryColours.Decide(ramp, BattIn(69, batt, BattBand.Mid));
+                check("battery: hysteresis does not promote the mid band early",
+                    d.Valid && d.Band == BattBand.Mid);
+
+                // Discrete mode is the old "no gradient" behaviour, with the boundaries fixed.
+                BattRamp steps = ramp.Clone();
+                steps.Smooth = false;
+                d = BatteryColours.Decide(steps, BattIn(70, batt, BattBand.None));
+                check("battery: steps mode jumps at the boundary instead of blending",
+                    d.Valid && d.Hex() == "14ff00" && !d.Transition);
+
+                // Write budget: two decisions that want the same LEDs must compare equal, which is
+                // what stops the firmware's per-write brightness step-down.
+                BattDecision a = BatteryColours.Decide(ramp, BattIn(90, batt, BattBand.None));
+                BattDecision b = BatteryColours.Decide(ramp, BattIn(89, batt, BattBand.None));
+                check("battery: the same step compares equal (write can be skipped)", a.SameTarget(b));
+                BattDecision c = BatteryColours.Decide(ramp, BattIn(60, batt, BattBand.None));
+                check("battery: a different step is a different target", !a.SameTarget(c));
+
+                // A ramp with a colour missing must fail loudly, not paint black.
+                BattRamp broken = ramp.Clone();
+                broken.High = null;
+                d = BatteryColours.Decide(broken, BattIn(100, batt, BattBand.None));
+                check("battery: a missing colour is reported, never silently applied",
+                    !d.Valid && d.Reason.IndexOf("colour missing") >= 0);
+
+                // Two boundaries one point apart must still decide without dividing by zero.
+                BattRamp tight = ramp.Clone();
+                tight.HighFrom = 72;
+                tight.MidFrom = 70;
+                d = BatteryColours.Decide(tight, BattIn(70, batt, BattBand.None));
+                check("battery: a two-point band still decides cleanly",
+                    d.Valid && d.Band == BattBand.Mid && d.Payload != null && d.Payload.Length == 7);
+
+                // A decision must survive a later config edit unchanged.
+                BattDecision frozen = BatteryColours.Decide(ramp, BattIn(100, batt, BattBand.None));
+                ramp.High = BattRamp.Colour(0x99, 0x99, 0x99);
+                check("battery: a decision does not alias the ramp it came from", frozen.Hex() == "14ff00");
+            }
+
+            // -----------------------------------------------------------------------------
+            // 1.6.0 B1: the single writer. Read before write, write gap, honest reporting.
+            // -----------------------------------------------------------------------------
+            {
+                BattRamp ramp = new BattRamp();
+                ramp.Low = BattRamp.Colour(0xC8, 0x00, 0x00);
+                ramp.Mid = BattRamp.Colour(0xC8, 0xC8, 0x00);
+                ramp.High = BattRamp.Colour(0x14, 0xFF, 0x00);
+                ramp.Charging = BattRamp.Colour(0x00, 0x00, 0xFF);
+                ramp.Full = BattRamp.Colour(0x00, 0xFF, 0xFF);
+                ramp.Zones = 2;                       // logo only, like the user's config
+
+                Dictionary<byte, byte[]> live = new Dictionary<byte, byte[]>();
+                live[0x01] = new byte[] { 0x00, 0x01, 0x05, 0x00, 0x28, 0x01, 0x00, 0xFF, 0xFF };
+                live[0x04] = new byte[] { 0x00, 0x04, 0x05, 0x00, 0x28, 0x01, 0x00, 0xFF, 0xFF };
+                live[0x0A] = new byte[] { 0x00, 0x0A, 0x05, 0x00, 0x28, 0x01, 0x00, 0xFF, 0xFF };
+                int writes = 0;
+                bool writeOk = true;
+
+                BatterySink sink = new BatterySink();
+                sink.ReadEffect = delegate(byte z) { byte[] v; return live.TryGetValue(z, out v) ? v : null; };
+                sink.WriteZone = delegate(byte z, byte[] payload, int bright)
+                {
+                    if (!writeOk) return false;
+                    writes++;
+                    byte[] rec = new byte[9];
+                    rec[0] = 0x00; rec[1] = z; rec[2] = payload[0];
+                    rec[3] = payload[1]; rec[4] = payload[2]; rec[5] = payload[3];
+                    rec[6] = payload[4]; rec[7] = payload[5]; rec[8] = payload[6];
+                    live[z] = rec;
+                    return true;
+                };
+
+                BatteryDriver drv = new BatteryDriver();
+                drv.MinWriteGapSeconds = 0;           // the gap has its own test below
+                BattDecision dHigh = BatteryColours.Decide(ramp, BattIn(90, Rz2.RzDevice.ChargeOnBattery, BattBand.None));
+
+                BattApplyReport rep = drv.Apply(sink, dHigh, false);
+                check("driver: the first apply writes exactly the owned zone",
+                    rep.Applied && rep.ZonesWritten == 1 && writes == 1 && !rep.Failed);
+                check("driver: the write lands on the owned zone, not on the others",
+                    live[0x04][6] == dHigh.Payload[4] && live[0x04][7] == dHigh.Payload[5] &&
+                    live[0x01][6] == 0x00 && live[0x0A][6] == 0x00);
+
+                writes = 0;
+                rep = drv.Apply(sink, dHigh, false);
+                check("driver: an already-correct LED is skipped, never rewritten",
+                    rep.Skipped && writes == 0 && rep.Message.IndexOf("already correct") >= 0);
+
+                // The gap exists to absorb flicker; a manual apply must punch through it. The first
+                // apply above stamped the gap, so it is live right now.
+                drv.MinWriteGapSeconds = 600;
+                BattDecision dCharge = BatteryColours.Decide(ramp, BattIn(-1, Rz2.RzDevice.ChargeCharging, BattBand.None));
+                writes = 0;
+                rep = drv.Apply(sink, dCharge, false);
+                check("driver: the write gap suppresses an automatic write", rep.Budget && writes == 0);
+                rep = drv.Apply(sink, dCharge, true);
+                check("driver: 'Apply now' punches through the write gap", rep.Applied && writes == 1);
+                drv.MinWriteGapSeconds = 0;
+
+                // Brightness is not part of "same colour": the firmware dims an idle zone and that
+                // must not be mistaken for a change, or the LED pumps.
+                byte[] dimmed = new byte[9];
+                Array.Copy(live[0x04], dimmed, 9);
+                live[0x04] = dimmed;
+                writes = 0;
+                rep = drv.Apply(sink, dCharge, false);
+                check("driver: a dimmed-but-correct zone is left alone", rep.Skipped && writes == 0);
+
+                // An unreadable device is reported, never assumed correct.
+                BatterySink blind = new BatterySink();
+                blind.ReadEffect = delegate(byte z) { return null; };
+                blind.WriteZone = delegate(byte z, byte[] payload, int bright) { writes++; return true; };
+                writes = 0;
+                rep = drv.Apply(blind, dCharge, true);
+                check("driver: an unreadable device fails loudly and writes nothing",
+                    rep.Failed && !rep.Skipped && writes == 0 &&
+                    rep.Message.IndexOf("asleep") >= 0);
+
+                // A rejected write is a failure, not a quiet success.
+                writeOk = false;
+                live[0x04] = new byte[] { 0x00, 0x04, 0x05, 0x00, 0x28, 0x01, 0x00, 0xFF, 0xFF };
+                writes = 0;
+                rep = drv.Apply(sink, dCharge, true);
+                check("driver: a rejected write is reported as a failure",
+                    rep.Failed && !rep.Applied && rep.ZonesWritten == 0);
+                writeOk = true;
+
+                // Ownership: a decision with no zone writes nothing at all.
+                BattRamp noZones = ramp.Clone();
+                noZones.Zones = 0;
+                BattDecision none = BatteryColours.Decide(noZones, BattIn(90, Rz2.RzDevice.ChargeOnBattery, BattBand.None));
+                writes = 0;
+                rep = drv.Apply(sink, none, true);
+                check("driver: no owned zone means no write", !rep.Applied && writes == 0);
+
+                // 1.7.1: a zone that is DARK (brightness 0, effect record intact) is not "already
+                // correct". That was the "LED stays dark after a long sleep" bug: the record
+                // matched, the writer skipped forever, and only a profile switch brought the LED
+                // back because it changed the record.
+                Dictionary<byte, byte[]> dim = new Dictionary<byte, byte[]>();
+                dim[0x04] = new byte[] { 0x00, 0x04, 0x01, 0x00, 0x00, 0x01, 0x14, 0xFF, 0x00 };
+                int dimBr = 0;
+                int dimWrites = 0;
+                BatterySink darkSink = new BatterySink();
+                darkSink.ReadEffect = delegate(byte z) { byte[] v; return dim.TryGetValue(z, out v) ? v : null; };
+                darkSink.ReadBrightness = delegate(byte z) { return z == 0x04 ? dimBr : -1; };
+                darkSink.WriteZone = delegate(byte z, byte[] p, int br) { dimWrites++; dimBr = br; return true; };
+
+                BattRamp ramp2 = new BattRamp();
+                ramp2.High = BattRamp.Colour(0x14, 0xFF, 0x00);
+                ramp2.Mid = BattRamp.Colour(0xC8, 0xC8, 0x00);
+                ramp2.Low = BattRamp.Colour(0xC8, 0x00, 0x00);
+                ramp2.Zones = 2;
+                BattDecision want2 = BatteryColours.Decide(ramp2, BattIn(100, Rz2.RzDevice.ChargeOnBattery, BattBand.None));
+
+                BatteryDriver drv2 = new BatteryDriver();
+                drv2.MinWriteGapSeconds = 0;
+                BattApplyReport darkRep = drv2.Apply(darkSink, want2, false);
+                check("driver: a dark LED with a matching record is rewritten, not skipped",
+                    darkRep.Applied && darkRep.DarkRepair && dimWrites == 1);
+
+                // The firmware's own idle dim is NOT fought: 42 is dimmed, not off.
+                dimBr = 42;
+                dimWrites = 0;
+                darkRep = drv2.Apply(darkSink, want2, false);
+                check("driver: a dimmed-but-lit LED is left alone", darkRep.Skipped && dimWrites == 0);
+
+                // The floor is deliberately tiny: 3 is still "lit".
+                dimBr = BatteryDriver.DarkFloor + 1;
+                dimWrites = 0;
+                darkRep = drv2.Apply(darkSink, want2, false);
+                check("driver: the dark floor is just above zero", darkRep.Skipped && dimWrites == 0);
             }
 
             sb.AppendLine();
@@ -8320,7 +8914,7 @@ namespace Rz3
             sb.AppendLine("host log tail:");
             try
             {
-                string log = Path.Combine(Application.StartupPath, "rz3_host.log");
+                string log = AppPaths.StateFile("rz3_host.log");
                 if (File.Exists(log))
                 {
                     string[] lines = File.ReadAllLines(log);
@@ -8504,8 +9098,24 @@ namespace Rz3
     {        [STAThread]
         // One instance only: two Rz3 processes would both answer the same trigger and run every
         // host action twice, and they would fight over the HID handle.
+        // --datadir <folder> is read by AppPaths itself; it is stripped here so it can appear
+        // anywhere on the command line without confusing the switch dispatch below.
+        internal static string[] WithoutDataDir(string[] args)
+        {
+            List<string> keep = new List<string>();
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a == AppPaths.OverrideSwitch) { i++; continue; }
+                if (a != null && a.StartsWith(AppPaths.OverrideSwitch + "=", StringComparison.OrdinalIgnoreCase)) continue;
+                keep.Add(a);
+            }
+            return keep.ToArray();
+        }
+
         static void Main(string[] args)
         {
+            args = WithoutDataDir(args);
             // Lab switches (--probe, --selftest, ...) talk to the device directly and may run next
             // to an open GUI instance; only the GUI and the tray honour the single instance rule.
             bool labMode = args.Length > 0 && args[0].StartsWith("--") && args[0] != "--tray";
@@ -8616,6 +9226,30 @@ namespace Rz3
                 Thread.Sleep(1500);
                 Application.DoEvents();
                 System.IO.File.WriteAllText("rz3_rgbtest.txt", f.RgbTest());
+                f.Close();
+                return;
+            }
+            if (args.Length > 0 && args[0] == "--battdiag")
+            {
+                Application.EnableVisualStyles();
+                MainForm f = new MainForm();
+                f.Show();
+                Application.DoEvents();
+                Thread.Sleep(1400);
+                Application.DoEvents();
+                System.IO.File.WriteAllText("rz3_battdiag.txt", f.BatteryDiag());
+                f.Close();
+                return;
+            }
+            if (args.Length > 0 && args[0] == "--battcolortest2")
+            {
+                Application.EnableVisualStyles();
+                MainForm f = new MainForm();
+                f.Show();
+                Application.DoEvents();
+                Thread.Sleep(1500);
+                Application.DoEvents();
+                System.IO.File.WriteAllText("rz3_battcolortest2.txt", f.BatteryColourTest2());
                 f.Close();
                 return;
             }
@@ -9027,7 +9661,7 @@ namespace Rz3
         {
             try
             {
-                string path = Path.Combine(Application.StartupPath, "rz3_crash.log");
+                string path = AppPaths.StateFile("rz3_crash.log");
                 try
                 {
                     FileInfo fi = new FileInfo(path);

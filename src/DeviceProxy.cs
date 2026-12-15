@@ -54,6 +54,7 @@ namespace Rz3
         }
 
         public string Firmware() { return Call<string>("Firmware", delegate(Rz2.IRzDevice d) { return d.Firmware(); }, null); }
+        public string SerialNumber() { return Call<string>("SerialNumber", delegate(Rz2.IRzDevice d) { return d.SerialNumber(); }, null); }
 
         public byte[] GetDpiClass(byte profileId) { return Call<byte[]>("GetDpiClass", delegate(Rz2.IRzDevice d) { return d.GetDpiClass(profileId); }, null); }
         public ushort[] GetDpi(byte profileId) { return Call<ushort[]>("GetDpi", delegate(Rz2.IRzDevice d) { return d.GetDpi(profileId); }, null); }

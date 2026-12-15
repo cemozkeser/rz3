@@ -83,8 +83,11 @@ The installer is **per-user and does not ask for elevation**. It:
 It does **not** install a Windows service, and that is deliberate — see
 [Why not a service?](#why-not-a-service).
 
-Rz3 stores its own configuration in one shared, version-independent folder,
-`%LOCALAPPDATA%\Rz3`, so upgrading never loses your host actions or preferences.
+Rz3 keeps its own configuration — host actions, locally remembered profile names, lighting and
+battery colours, and the tray and window preferences — in **one shared, version-independent
+folder**, `%LOCALAPPDATA%\Rz3`, so installing a new version or removing an old one never loses it.
+(Before 1.5.0 those files sat next to `Rz3.exe`; the first start after upgrading copies them across,
+without overwriting anything.)
 
 ### Option B — portable
 
@@ -219,11 +222,14 @@ re-applies it when something else has changed them. Presets and the Dominant pre
 
 **Battery colours** work like OpenRGB's Hardware Sync, with the mouse's battery as the sensor:
 one colour while charging, one when full, and a ramp (high / medium / low) on battery whose
-thresholds and brightness are configurable. The ramp blends between the steps by default, so the
-colour slides instead of jumping. The feature has its own page in the Lighting tab, can be bound
-to individual LEDs (scroll wheel / logo / base light) and writes the live layer only: the profile
-keeps its stored colour and gets it back when the feature is switched off. While it is on,
-Dominant mode and the dim-on-battery policy skip exactly the zones it owns.
+thresholds and brightness are configurable. The ramp is **one master setting for every profile**:
+the ticked LEDs follow the battery whatever onboard profile the mouse is running, and the colour
+moves in visible steps (each band is split into eight) rather than a slide that moves a couple of
+RGB units per percent. The feature has its own page in the Lighting tab, can be bound to individual
+LEDs (scroll wheel / logo / base light) and writes the live layer only: the profile keeps its
+stored colour for the LEDs the battery does not own, and gets it back when the feature is switched
+off. The *Profile colour* page locks the zones the battery owns and points at this page. While it
+is on, Dominant mode and the dim-on-battery policy skip exactly the zones it owns.
 
 ### Raw command
 
@@ -345,11 +351,12 @@ docs/
   RELEASING.md    how a new version is cut and published
 ```
 
-**Separate device -> shared state -> per-version program.** Configuration that belongs to the
-mouse is written to the mouse. Configuration the mouse cannot store (host actions, locally
-remembered profile names, UI preferences) lives in `%LOCALAPPDATA%\Rz3`. The program itself is
-installed per version. That is what lets several versions coexist and lets an uninstall leave
-your settings alone.
+**Device -> shared state -> per-version program.** Configuration that belongs to the mouse is
+written to the mouse. Configuration the mouse cannot store (host actions, locally remembered
+profile names, lighting colours, UI preferences) lives in one shared, version-independent folder,
+`%LOCALAPPDATA%\Rz3`. The program itself is installed per version, so several versions coexist and
+a bad upgrade can be undone by starting the other one — and because the state is shared, switching
+between versions does not change the settings they see.
 
 ---
 
@@ -443,7 +450,8 @@ title, the exe, the install folder and the Add/Remove Programs row cannot disagr
 
 Each release installs into its own folder, `%LOCALAPPDATA%\Programs\Rz3\<version>`. Installing
 version 1.1.0 next to 1.0.0 does not disturb 1.0.0, which is the escape hatch if a new version
-misbehaves.
+misbehaves. Both versions read the same settings from `%LOCALAPPDATA%\Rz3`, so switching between
+them keeps your host actions and preferences.
 
 Release procedure: [`docs/RELEASING.md`](docs/RELEASING.md).
 
@@ -468,6 +476,10 @@ These are real and measured, not guesses.
 - **A Windows service cannot host the engine.** Services run in session 0 and cannot reach the
   interactive desktop, so they cannot install a keyboard hook in your session or inject keys
   into it. The installer uses a per-user autostart entry instead.
+- **Uninstalling keeps Rz3's own settings unless you ask it not to.** Host actions, locally
+  remembered profile names, lighting colours and the UI preferences live in `%LOCALAPPDATA%\Rz3`,
+  shared by every installed version; the uninstaller asks before removing that folder. The mouse's
+  own settings — profiles, mappings, DPI, polling, lighting — live in the mouse either way.
 - **Unsigned binaries.** There is no code-signing certificate for this project, so Windows
   SmartScreen will warn on first run. Verify the SHA-256 in the release notes if you care, and
   build from source if you would rather trust the code than a signature.

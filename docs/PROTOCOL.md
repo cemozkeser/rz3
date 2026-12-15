@@ -446,8 +446,24 @@ Notes that matter:
 
 ## 12. Lighting
 
-**Effects are device-wide** in this firmware: switching profile does not change lighting.
+**Lighting is per profile.** The firmware keeps one lighting record per onboard profile and the
+profile switch applies that profile's record. An earlier revision of this page said the opposite
+("effects are device-wide"); that was wrong and was caused by Rz3 1.0.x always sending slot `0x01`
+for both reads and writes, so only profile 1's record was ever touched. Measured on the device on
+01.12.2026: writing slot `0` changed the live LEDs while slot 2 stayed untouched, writing slot `1`
+stored profile 1, and switching profiles applied each profile's own record. Implemented in 1.1.0.
+**Corrected 10.12.2026.**
+
 Effect id `0x0F/0x02`; accepted ids on `0x00CC`: `0,1,2,3,4,5,8`. Ids `6,7,9` return `0x05`.
+
+The first argument of `0F/02`, `0F/04`, `0F/82` and `0F/84` is that slot:
+
+| Slot argument | Meaning |
+|---|---|
+| `0` | **live layer only** — the LEDs change now, no profile record is written |
+| `1..5` | that profile's **stored** record is written and, if it is the active profile, applied |
+| read `0` | the current live state |
+| read `1..5` | that profile's stored record |
 
 | Effect id | Meaning |
 |---|---|
@@ -459,8 +475,14 @@ Effect id `0x0F/0x02`; accepted ids on `0x00CC`: `0,1,2,3,4,5,8`. Ids `6,7,9` re
 | `5` | accepted, meaning **unverified** (reactive/fire family) |
 | `8` | custom frame |
 
-A custom frame uses a 13-column matrix (`2C/0F`). Brightness is global. Separate brightness for
+A custom frame uses a 13-column matrix (`2C/0F`). Brightness is per slot **and** per zone
+(`0F/04`); writing zone `0` ("all") is accepted but cannot be read back. Separate brightness for
 battery mode (`0F/83`) answers `0x03` — not supported.
+
+A firmware behaviour that matters more than any command here: **every live-layer write steps that
+zone's brightness down a notch** (measured `85 → 42 → 21`). Re-asserting a colour on a timer
+therefore produces dim/bright pumping, and writing on every battery-percent change fades the LED
+to dark. Re-applies must be rare and paced — see §13.
 
 ---
 
@@ -468,7 +490,7 @@ battery mode (`0F/83`) answers `0x03` — not supported.
 
 | Command | Meaning | Notes |
 |---|---|---|
-| `07/80` | battery level | percent |
+| `07/80` | battery level | raw `0..255`; Rz3 reports `round(raw / 255 * 100)` percent |
 | `07/81` / `07/01` | low battery threshold read / write | stores `5..100` exactly |
 | `07/82` | **max LED brightness on battery** | one byte `0..100`, factory default `85`. The firmware holds the live LEDs at or below this while on battery; writes above it get pulled back down (reads as a flicker). |
 | `07/83` / `07/03` | time to sleep read / write | stores `10..65535` seconds exactly |
@@ -516,7 +538,8 @@ charge state is the **mouse's** state, not the PC's.
 | Setting | Scope |
 |---|---|
 | Mappings (both layers), DPI, polling, debounce, profile name | **per profile** |
-| Scroll mode / acceleration / strength / Smart Reel, lighting, low-battery threshold, sleep time | **global** |
+| Lighting — one stored record per profile, plus a shared live layer | **per profile**; slot `0` is live-only (§12) |
+| Scroll mode / acceleration / strength / Smart Reel, low-battery threshold, sleep time | **global** |
 
 Rz3 reflects this in its UI: green banner = per profile, orange banner = device-wide.
 

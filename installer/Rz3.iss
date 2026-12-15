@@ -33,9 +33,13 @@
 ;     Each release installs into its own folder, %LOCALAPPDATA%\Programs\Rz3\<version>. A new
 ;     version never overwrites the files of the old one, so "which build am I running" stays
 ;     answerable and a bad upgrade can be undone by starting the other one. Shared, versionless
-;     user state (action tables, names, UI prefs) deliberately stays in ONE place,
-;     %LOCALAPPDATA%\Rz3, so upgrading does not lose configuration. The uninstaller only
+;     user state (action tables, names, lighting colours, UI prefs) deliberately stays in ONE
+;     place, %LOCALAPPDATA%\Rz3, so upgrading does not lose configuration. The uninstaller only
 ;     removes that state when the user asks for it.
+;
+;     Since 1.5.0 the program really reads that folder (src/AppPaths.cs). On the first start after
+;     an upgrade from 1.4 or older it copies any state it finds next to the old exe into the shared
+;     folder, without overwriting, so an upgrade never starts empty.
 ;
 ;     A version that is already installed is upgraded in place. The optional entry "Remove old
 ;     versions after installing" deletes older version folders once the new one is in place.
@@ -136,20 +140,19 @@ Root: HKCU; Subkey: "Software\Rz3"; ValueType: string; ValueName: "InstallVersio
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Start Rz3 now"; Flags: nowait postinstall skipifsilent
 
+[Dirs]
+; The shared state folder. Created up front so the user can see where the settings live and the
+; first start never has to invent it; "uninsneveruninstall" keeps it (and everything in it) when a
+; version is removed.
+Name: "{localappdata}\Rz3"; Flags: uninsneveruninstall
+
 [UninstallDelete]
-; Rz3 writes its runtime files next to the executable (that is how a portable copy stays
-; self-contained), so a version folder is never empty at uninstall time. These are the files the
-; program itself creates; they are deleted so the folder can go away. Note that the *shared*
-; configuration in %LOCALAPPDATA%\Rz3 is a different thing and is handled in [Code] - it is kept
-; unless the user asks for it to be removed.
-Type: files; Name: "{app}\rz3_host.json"
-Type: files; Name: "{app}\rz3_host.log"
-Type: files; Name: "{app}\rz3_names.json"
-Type: files; Name: "{app}\rz3_dpi.json"
-Type: files; Name: "{app}\rz3_ui.json"
-Type: files; Name: "{app}\rz3_power.json"
-Type: files; Name: "{app}\rz3_rate_cal.json"
-Type: files; Name: "{app}\rz3_crash.log"
+; Since 1.5.0 the state (host actions, names, colours, power policy, UI prefs, logs) lives in
+; %LOCALAPPDATA%\Rz3 and is handled in [Code] below: it survives unless the user asks for it to be
+; removed. Older versions kept COPIES of that state inside their own folder; those copies were
+; migrated on first start and are deliberately not deleted here - an uninstaller must never be the
+; thing that destroys user data it cannot verify.
+; What remains below is throwaway lab output.
 Type: files; Name: "{app}\rz3_logictest.txt"
 Type: files; Name: "{app}\rz3_uicheck.txt"
 Type: files; Name: "{app}\rz3_traytest.txt"

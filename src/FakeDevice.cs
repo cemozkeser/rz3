@@ -16,6 +16,7 @@ namespace Rz3
         public bool IsOpen;
         public int ConnectFailures;              // when > 0, Open() fails that many times
         public string FirmwareText = "0x0101";
+        public string SerialText = "PM2511H33700120";
         public int BatteryValue = -1;
         public int ChargeValue = Rz2.RzDevice.ChargeUnknown;
         public int LinkValue = Rz2.RzDevice.LinkNone;
@@ -62,6 +63,7 @@ namespace Rz3
         }
 
         public string Firmware() { return FirmwareText; }
+        public string SerialNumber() { return SerialText; }
         public int Battery() { return BatteryValue; }
         public int ChargeState(out int batteryPercent) { batteryPercent = BatteryValue; return ChargeValue; }
         public int Charging() { return ChargeValue == Rz2.RzDevice.ChargeCharging ? 1 : 0; }

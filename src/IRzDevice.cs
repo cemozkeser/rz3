@@ -27,6 +27,7 @@ namespace Rz2
         byte[] Transact(byte commandClass, byte commandId, byte[] args, byte dataSize, byte tx);
 
         string Firmware();
+        string SerialNumber();
 
         byte[] GetDpiClass(byte profileId);
         ushort[] GetDpi(byte profileId);

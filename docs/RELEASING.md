@@ -128,8 +128,10 @@ Verify the installer before publishing:
 ```powershell
 # install it, start it, check the tray icon and one host action
 .\dist\Rz3-Setup-1.0.1.exe
-# then confirm the version in the window title, then uninstall from
-# Settings > Apps and check that the shared %LOCALAPPDATA%\Rz3 folder is preserved
+# then confirm the version in the window title, then uninstall from Settings > Apps.
+# Expected: the mouse keeps its profiles, mappings, DPI and lighting (they live in the mouse), and
+# %LOCALAPPDATA%\Rz3 (host actions, names, lighting colours, UI preferences) is kept unless you
+# answer "yes" to the uninstaller's question about it.
 ```
 
 ---

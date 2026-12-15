@@ -202,7 +202,7 @@ namespace Rz3
     {
         static string FilePath
         {
-            get { return Path.Combine(Application.StartupPath, "rz3_ui.json"); }
+            get { return AppPaths.StateFile("rz3_ui.json"); }
         }
 
         static Dictionary<string, string> Read()

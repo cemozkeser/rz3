@@ -48,6 +48,7 @@ namespace Rz3
         public string DevicePath = "";
         public ushort Pid;
         public string Firmware = "";
+        public string Serial = "";               // 00/82 printed serial (e.g. "PM2511H33700120")
         public int Battery = -1;                 // 0..100, -1 = unknown
         public int Charge = Rz2.RzDevice.ChargeUnknown;
         public int Link = Rz2.RzDevice.LinkNone;
@@ -82,6 +83,7 @@ namespace Rz3
             s.Connected = true;
             try { s.DevicePath = dev.Path; s.Pid = dev.Pid; } catch { }
             try { string fw = dev.Firmware(); if (!string.IsNullOrEmpty(fw)) s.Firmware = fw; } catch { }
+            try { string sn = dev.SerialNumber(); if (!string.IsNullOrEmpty(sn)) s.Serial = sn; } catch { }
             try
             {
                 int pct;

@@ -110,7 +110,8 @@ if (Test-Path $exeOut) { Remove-Item $exeOut -Force }
 # it always was for this compiler: as generated assembly attributes compiled next to the code.
 # This file is a build artifact (regenerated on every build), never edited by hand.
 $sources = @('Program.cs', 'Mapping.cs', 'RzDevice.cs', 'RateMeter.cs', 'HostEngine.cs', 'TrayIcon.cs', 'Version.cs',
-    'IRzDevice.cs', 'DeviceSnapshot.cs', 'DeviceWorker.cs', 'FakeDevice.cs', 'DeviceProxy.cs')
+    'IRzDevice.cs', 'DeviceSnapshot.cs', 'DeviceWorker.cs', 'FakeDevice.cs', 'DeviceProxy.cs', 'AppPaths.cs',
+    'BatteryColours.cs', 'BatteryDriver.cs')
 Step "generating version attributes ($numericVersion)"
 $attrFile = Join-Path $src 'AssemblyInfo.g.cs'
 @"
@@ -176,8 +177,12 @@ New-Item -ItemType Directory -Force -Path $testDir | Out-Null
 try {
     Copy-Item $exeOut (Join-Path $testDir 'Rz3.exe') -Force
     Copy-Item (Join-Path $src 'Rz3.ico') (Join-Path $testDir 'Rz3.ico') -Force
+    # Since 1.5.0 the state lives in %LOCALAPPDATA%\Rz3, so a test run has to be pointed at its own
+    # folder - copying the exe into a scratch folder no longer isolates it from the real config.
+    $dataDir = Join-Path $testDir 'data'
+    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Push-Location $testDir
-    try { & (Join-Path $testDir 'Rz3.exe') '--logictest' | Out-Null }
+    try { & (Join-Path $testDir 'Rz3.exe') '--logictest' '--datadir' $dataDir | Out-Null }
     finally { Pop-Location }
     $resultFile = Join-Path $testDir 'rz3_logictest.txt'
     if (-not (Test-Path $resultFile)) { Fail '--logictest produced no result file' }
