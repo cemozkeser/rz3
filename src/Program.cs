@@ -63,7 +63,20 @@ namespace Rz3
         readonly CheckBox[][] _modBox = new CheckBox[MapTable.InputKeys.Length][];
         readonly ComboBox[] _shortcutBox = new ComboBox[MapTable.InputKeys.Length];
         Label _status, _bat, _charge, _dpiLabel;
-        NumericUpDown _dpi, _clutchDpi, _lowBat, _idle;
+        // Footer hover-help bar: describes the selected tab by default, and the control under
+        // the cursor while a wired control is hovered (see HookHovers / TabHint).
+        Label _hintBar;
+        string _hintBase = "";
+        TableLayoutPanel _footer;
+        // The footer's prominent "which profile am I editing" badge (bold Razer green).
+        Label _profBadge;
+        // Hover/focus state for WireHover: which wired control is under the cursor, and which
+        // one holds the keyboard focus. The footer resolves in that order - hover hint, then
+        // focused-control hint, then the tab description - so a mouse leaving a focused control
+        // cannot overwrite the keyboard user's hint.
+        bool _hintHovered;
+        Control _focusWired;
+        NumericUpDown _dpi, _clutchDpi;
         ComboBox _poll, _scrollMode;
         TrackBar _bright;
         CheckBox _scrollAccel, _onlyDirty, _hsMode;
@@ -118,7 +131,6 @@ namespace Rz3
         BattDecision _battLastGood;           // last decision that was valid, for "level unreadable"
         string _battLastLogLine = "";
         TabControl _lightTabs;        // Profile colour / Battery colours sub-tabs
-        Button _zoneBattGo;           // "Open Battery colours" shortcut on the Profile colour page
         int _battCheckSec = 15;       // how often the live layer is inspected for drift
         int _battBrightness = 85;
         int _battMidThreshold = 60;
@@ -198,34 +210,77 @@ namespace Rz3
             LoadRgbConfig();
             if (movedSettings.Length > 0) HostLog(movedSettings);
 
+            // Tab order follows ownership: per-profile things first (Profiles, Buttons, Host
+            // actions, Profile settings, Lighting), then the two global device pages (Scroll
+            // feel, Power & battery), then the debug page. The old layout had "Power" twice -
+            // once as a sub-tab of "Device (global)" and once as its own tab - with the tray
+            // checkboxes assigned in both places; 1.8.0 merges them into one page.
             _tabs = new TabControl { Dock = DockStyle.Fill };
             _tabs.TabPages.Add(BuildProfilesPage());
             _tabs.TabPages.Add(BuildButtonsPage());
             _tabs.TabPages.Add(BuildHostPage());
             _tabs.TabPages.Add(BuildProfileSettingsPage());
-            _tabs.TabPages.Add(BuildDevicePage());
             _tabs.TabPages.Add(BuildLightingPage());
+            _tabs.TabPages.Add(BuildDevicePage());
             _tabs.TabPages.Add(BuildPowerPage());
             _tabs.TabPages.Add(BuildRawPage());
+            _tabs.SelectedIndexChanged += delegate { _hintBase = TabHint(_tabs.SelectedTab); ShowHint(_hintBase); };
             Controls.Add(_tabs);
 
-            TableLayoutPanel bottom = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 82, ColumnCount = 1 };
-            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
-            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
-            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-            _status = new Label { Dock = DockStyle.Fill, Text = "Looking for device...", AutoEllipsis = true };
-            _bat = new Label { Dock = DockStyle.Fill, Text = "" };
-            FlowLayoutPanel row = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            Button apply = new Button { Text = "Write mappings to device", Width = 190, Height = 24, Margin = new Padding(0, 0, 6, 0) };
-            apply.Click += delegate { ApplyMap(); };
-            Button reload = new Button { Text = "Reconnect", Width = 100, Height = 24, Margin = new Padding(0, 0, 6, 0) };
-            reload.Click += delegate { Connect(); };
-            _onlyDirty = new CheckBox { Text = "Only rows I changed", Width = 170, Checked = true };
-            row.Controls.Add(apply);
+            // The footer is a dark strip with three lines (1.8.1):
+            //   [green hint bar]                 - hover help / the selected tab's description
+            //   [profile badge][status][battery] - the profile being edited, bold Razer green,
+            //                                      always visible instead of hiding in the gray
+            //                                      status text
+            //   [Save all][Reconnect]            - the two master actions. The tab primaries
+            //                                      (Write mappings, Apply settings, Save actions)
+            //                                      moved INTO their tabs: a mapping button
+            //                                      sitting in the footer while another tab is
+            //                                      open was the old inconsistency.
+            TableLayoutPanel bottom = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 94, ColumnCount = 1, BackColor = Color.FromArgb(37, 37, 38) };
+            _footer = bottom;
+            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));   // hover-help bar
+            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));   // badge + status + battery
+            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));   // master actions
+            _hintBar = new Label
+            {
+                Dock = DockStyle.Fill,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(14, 0, 8, 0),
+                BackColor = Color.FromArgb(43, 52, 43),
+                ForeColor = Color.FromArgb(126, 222, 126),
+                Text = ""
+            };
+            TableLayoutPanel statusRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, BackColor = Color.FromArgb(37, 37, 38), Margin = new Padding(0) };
+            statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _profBadge = new Label
+            {
+                AutoSize = true,
+                Padding = new Padding(14, 4, 12, 0),
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(126, 222, 126),
+                BackColor = Color.FromArgb(37, 37, 38),
+                Text = "\u25CF Editing: -"
+            };
+            _status = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(0, 4, 8, 0), BackColor = Color.FromArgb(37, 37, 38), ForeColor = Color.FromArgb(214, 214, 214), Text = "Looking for device..." };
+            _bat = new Label { AutoSize = true, Padding = new Padding(0, 4, 14, 0), BackColor = Color.FromArgb(37, 37, 38), ForeColor = Color.FromArgb(214, 214, 214), Text = "" };
+            statusRow.Controls.Add(_profBadge, 0, 0);
+            statusRow.Controls.Add(_status, 1, 0);
+            statusRow.Controls.Add(_bat, 2, 0);
+            FlowLayoutPanel row = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, BackColor = Color.FromArgb(37, 37, 38), Padding = new Padding(10, 6, 0, 0) };
+            Button saveAll = MkPrimary("Save all",
+                "Writes every tab's current values to the mouse in one pass: dirty mapping rows, DPI/polling/debounce, scroll feel, power settings, lighting and the action table.",
+                delegate { SaveAll(); });
+            Button reload = MkButton("Reconnect",
+                "Re-open the HID connection to the mouse. Use it after closing Razer Synapse, replugging the dongle, or after 'device stopped answering'.",
+                delegate { Connect(); });
+            row.Controls.Add(saveAll);
             row.Controls.Add(reload);
-            row.Controls.Add(_onlyDirty);
-            bottom.Controls.Add(_status, 0, 0);
-            bottom.Controls.Add(_bat, 0, 1);
+            bottom.Controls.Add(_hintBar, 0, 0);
+            bottom.Controls.Add(statusRow, 0, 1);
             bottom.Controls.Add(row, 0, 2);
             Controls.Add(bottom);
 
@@ -343,6 +398,14 @@ namespace Rz3
                 InitRuntime();
                 Connect();
             };
+
+            // 1.8.0 hover help: every control that carries an explanation in its Tag is wired
+            // here - once, after all pages exist - so the footer hint bar guides the user.
+            HookHovers(this);
+            StyleFooterButton(reload);   // the footer's secondary button keeps the dark palette
+            _hintBase = TabHint(_tabs.SelectedTab);
+            ShowHint(_hintBase);
+            UpdateProfileHeaders();      // name the edited profile in every header + the footer badge
         }
 
         // Makes sure the notification icon is registered with the shell, and re-registers it if
@@ -642,6 +705,7 @@ namespace Rz3
         TabPage BuildProfilesPage()
         {
             TabPage p = new TabPage("Profiles");
+            p.Name = "tab.profiles";
             TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 3, Padding = new Padding(12), Height = 190 };
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 340));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
@@ -655,38 +719,42 @@ namespace Rz3
             t.Controls.Add(new Label { Text = "Onboard profile", Dock = DockStyle.Fill }, 0, 0);
             t.Controls.Add(new Label { Text = "Name", Dock = DockStyle.Fill }, 1, 0);
 
-            _profiles = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
+            _profiles = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, Tag = "The mouse's onboard profiles. Selecting one makes every per-profile tab (Buttons, Profile settings, Lighting) edit that profile." };
             _profiles.SelectedIndexChanged += delegate { SelectProfile(); };
             t.Controls.Add(_profiles, 0, 1);
 
-            _nameBox = new TextBox { Dock = DockStyle.Fill };
+            _nameBox = new TextBox { Dock = DockStyle.Fill, Tag = "The selected profile's name. Rename writes it to the device; names only stick on profiles Razer Synapse created - others are kept locally, shown with '(local)'." };
             t.Controls.Add(_nameBox, 1, 1);
-            Button rename = new Button { Text = "Rename", Dock = DockStyle.Fill };
+            Button rename = new Button { Text = "Rename", Dock = DockStyle.Fill, Tag = "Rename the selected profile. Names only stick on profiles Razer Synapse created; the others are kept locally and shown with '(local)'." };
             rename.Click += delegate { RenameProfile(); };
             t.Controls.Add(rename, 2, 1);
 
             FlowLayoutPanel row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            row1.Controls.Add(MkButton("Activate", delegate { ActivateProfile(); }));
-            row1.Controls.Add(MkButton("New", delegate { NewProfile(); }));
-            row1.Controls.Add(MkButton("Clone", delegate { CloneProfile(); }));
-            row1.Controls.Add(MkButton("Delete", delegate { DeleteProfile(); }));
-            row1.Controls.Add(MkButton("Refresh", delegate { LoadProfiles(); }));
+            // 1.8.1: the "Activate" button is gone - selecting a profile in the list above
+            // activates it on the mouse (SelectProfile -> ActivateSelected). One less button
+            // to discover, and the list always tells the truth about what the mouse runs.
+            row1.Controls.Add(MkButton("New", "Create a new onboard profile (the mouse holds at most 5). The last profile cannot be deleted.", delegate { NewProfile(); }));
+            row1.Controls.Add(MkButton("Clone", "Copy the selected profile - its mappings (both layers), DPI, polling rate and name ('X copy') - into a new profile.", delegate { CloneProfile(); }));
+            row1.Controls.Add(MkButton("Delete", "Delete the selected profile. The device refuses to delete the last one.", delegate { DeleteProfile(); }));
+            row1.Controls.Add(MkButton("Refresh", "Re-read the profile list and their names from the mouse.", delegate { LoadProfiles(); }));
             t.Controls.Add(row1, 0, 2);
             t.SetColumnSpan(row1, 3);
 
             FlowLayoutPanel row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            row2.Controls.Add(MkButton("Save profile to file", delegate { SaveProfileFile(); }));
-            row2.Controls.Add(MkButton("Load profile from file", delegate { LoadProfileFile(); }));
-            row2.Controls.Add(MkButton("Reset to Razer defaults", delegate { ResetDefaults(); }));
+            row2.Controls.Add(MkButton("Save profile to file", "Export the selected profile - name, DPI, polling and both mapping layers - to a .rz3p file as a backup or to share it.", delegate { SaveProfileFile(); }));
+            row2.Controls.Add(MkButton("Load profile from file", "Import a .rz3p file (name, DPI, polling, mappings) onto the selected profile, overwriting its mappings.", delegate { LoadProfileFile(); }));
+            row2.Controls.Add(MkButton("Reset to Razer defaults", "Restore the factory mapping table of the selected profile (all buttons back to their Razer defaults).", delegate { ResetDefaults(); }));
             t.Controls.Add(row2, 0, 3);
             t.SetColumnSpan(row2, 3);
 
             Label hint = new Label
             {
                 Dock = DockStyle.Fill,
-                Text = "Mappings, DPI, polling and debounce belong to the profile (green tabs). " +
-                       "Scroll feel, lighting and power are global (orange tab). The device refuses to delete " +
-                       "the last profile; names only stick on profiles Razer Synapse created."
+                ForeColor = SystemColors.GrayText,
+                Text = "Mappings, DPI, polling and debounce belong to the selected profile (green banners). " +
+                       "Host actions, scroll feel and power are device-wide or PC-wide (orange banners); inside " +
+                       "Lighting, the 'Battery colours' sub-tab is a master setting for every profile. The device " +
+                       "refuses to delete the last profile; names only stick on profiles Razer Synapse created."
             };
             t.Controls.Add(hint, 0, 4);
             t.SetColumnSpan(hint, 3);
@@ -707,17 +775,169 @@ namespace Rz3
             return p;
         }
 
-        static Button MkButton(string text, EventHandler onClick)
+        // Every app button is created through these factories: the hint argument is stored in
+        // Tag (HookHovers wires it into the footer hint bar) and the width is measured from the
+        // text, so buttons in a row have comfortable, consistent padding instead of a grid of
+        // fixed 150 px boxes that clip long labels and leave short ones drowning in space.
+        static readonly Font ButtonFont = new Font("Segoe UI", 9f);
+
+        static Button MkButton(string text, string hint, EventHandler onClick)
         {
-            Button b = new Button { Text = text, Width = 150, Height = 24, Margin = new Padding(0, 0, 6, 0) };
+            Button b = new Button { Text = text, Height = 24, Margin = new Padding(0, 0, 8, 0), Tag = hint };
             b.Click += onClick;
+            Size s = TextRenderer.MeasureText(text, ButtonFont);
+            b.Width = Math.Max(64, s.Width + 26);
             return b;
+        }
+
+        // The primary action of a tab (Write mappings, Apply settings, Save actions, Save all):
+        // Razer-green fill with bold white text, so it never gets lost among the secondary
+        // buttons. Same Tag-hint contract; StyleAction skips it (its BackColor is not the
+        // default control colour) and keeps this palette.
+        static Button MkPrimary(string text, string hint, EventHandler onClick)
+        {
+            Button b = new Button { Text = text, Height = 26, Margin = new Padding(0, 0, 10, 0), Tag = hint };
+            StylePrimary(b);
+            b.Click += onClick;
+            Size s = TextRenderer.MeasureText(text, ButtonFont);
+            b.Width = Math.Max(90, s.Width + 30);
+            return b;
+        }
+
+        static void StylePrimary(Button b)
+        {
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.BorderColor = Color.FromArgb(35, 100, 35);
+            b.BackColor = Color.FromArgb(46, 125, 50);
+            b.ForeColor = Color.White;
+            b.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(61, 156, 66);
+            b.FlatAppearance.MouseDownBackColor = Color.FromArgb(38, 105, 42);
+        }
+
+        // ---------------- footer hover help (1.8.0) ----------------
+        // The footer's top line is a hint bar. By default it describes the selected tab; while
+        // the cursor rests on a wired control (a button, a checkbox) the bar shows that
+        // control's explanation and the control itself highlights. This is the "which button
+        // does what" guide: the user no longer has to click to find out.
+        void ShowHint(string text)
+        {
+            if (_hintBar != null) _hintBar.Text = text;
+        }
+
+        // The default hint-bar text: one sentence per tab. Keyed by the page's stable Name
+        // (tab.profiles, tab.buttons, ...) so renaming a tab's visible title cannot silently
+        // break its hint; an unnamed page falls through to "".
+        string TabHint(TabPage page)
+        {
+            if (page == null) return "";
+            switch (page.Name)
+            {
+                case "tab.profiles":
+                    return "Profiles - the mouse keeps mappings, DPI and lighting per onboard profile. Pick one here: it becomes the mouse's active profile immediately. Then work in the other tabs.";
+                case "tab.buttons":
+                    return "Buttons - map every mouse button per profile and layer. 'Write mappings to device' (footer) pushes the changes into the firmware.";
+                case "tab.host":
+                    return "Host actions - what the firmware cannot do (sequences, programs, text, turbo) runs here while Rz3 runs; the button sends a spare key (F13..F24).";
+                case "tab.profile-settings":
+                    return "Profile settings - DPI, clutch DPI, polling rate and debounce of the selected profile. They are stored inside the mouse, no activation needed.";
+                case "tab.lighting":
+                    return "Lighting - one colour record per profile. The 'Battery colours' sub-tab adds the master charge-driven LED ramp.";
+                case "tab.scroll":
+                    return "Scroll feel - global scroll behaviour: reel mode, smart reel sensitivity and virtual acceleration.";
+                case "tab.power":
+                    return "Power & battery - live battery level, sleep timeout, low-battery warning, on-battery lighting behaviour and tray options.";
+                case "tab.raw":
+                    return "Raw command - the lab page: send raw HID feature requests (class/cmd/args) and read the reply. It is how every protocol fact in docs/PROTOCOL.md was found; daily use never needs it.";
+            }
+            return "";
+        }
+
+        // Wires every control that carries an explanation in its Tag: hover shows the
+        // explanation in the footer bar and highlights the control. Runs once from the
+        // constructor, after all pages exist.
+        void HookHovers(Control root)
+        {
+            foreach (Control c in root.Controls)
+            {
+                Button b = c as Button;
+                if (b != null) StyleAction(b);
+                string hint = c.Tag as string;
+                if (hint != null && hint.Length > 0) WireHover(c, hint);
+                if (c.HasChildren) HookHovers(c);
+            }
+        }
+
+        void WireHover(Control c, string hint)
+        {
+            c.MouseEnter += delegate { _hintHovered = true; ShowHint(hint); };
+            c.MouseLeave += delegate
+            {
+                _hintHovered = false;
+                // Cursor gone: show the focused wired control's hint (the keyboard guide wins)
+                // or fall back to the selected tab's description.
+                ShowHint(c.ContainsFocus ? hint : HintOf(_focusWired));
+            };
+            // Keyboard users get the same guide: tabbing onto a control explains it.
+            c.GotFocus += delegate { _focusWired = c; ShowHint(hint); };
+            c.LostFocus += delegate
+            {
+                if (_focusWired == c) _focusWired = null;
+                // While a wired control is hovered its hint is already on the bar; only the
+                // un-hovered case restores the tab description.
+                if (!_hintHovered) ShowHint(_hintBase);
+            };
+            CheckBox cb = c as CheckBox;
+            // Only light-background checkboxes get the hover tint; the footer's dark checkbox
+            // would turn unreadable with a light tint under light text.
+            if (cb != null && cb.BackColor == SystemColors.Control)
+            {
+                Color baseColor = cb.BackColor;
+                c.MouseEnter += delegate { cb.BackColor = Color.FromArgb(231, 244, 232); };
+                c.MouseLeave += delegate { cb.BackColor = baseColor; };
+            }
+        }
+
+        // The hint a control carries (its Tag), or the tab description when it has none.
+        string HintOf(Control c)
+        {
+            string h = c != null ? c.Tag as string : null;
+            return h != null && h.Length > 0 ? h : _hintBase;
+        }
+
+        // Flat buttons with a green hover tint: the highlight the user asked for. The system
+        // theme's own hover is subtle; this one is unmistakable and matches the Razer accent.
+        // Colour-swatch buttons (the lighting "Colour..." button, the five battery state
+        // buttons) keep their own BackColor as the swatch, so they are skipped here - a green
+        // hover fill would hide which colour is currently picked.
+        static void StyleAction(Button b)
+        {
+            if (b.BackColor != SystemColors.Control) return;
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.BorderColor = Color.FromArgb(190, 190, 190);
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(231, 244, 232);
+            b.FlatAppearance.MouseDownBackColor = Color.FromArgb(210, 235, 213);
+        }
+
+        // Dark palette for the two footer buttons (they sit on the dark strip).
+        void StyleFooterButton(Button b)
+        {
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.BorderColor = Color.FromArgb(84, 84, 86);
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(62, 82, 62);
+            b.FlatAppearance.MouseDownBackColor = Color.FromArgb(50, 68, 50);
+            b.BackColor = Color.FromArgb(51, 51, 54);
+            b.ForeColor = Color.White;
         }
 
         // ---------------- mappings ----------------
         TabPage BuildButtonsPage()
         {
             TabPage p = new TabPage("Buttons");
+            p.Name = "tab.buttons";
             _btnBanner = Banner("Stored inside profile", true);
             TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, Padding = new Padding(8), AutoScroll = true };
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
@@ -741,32 +961,33 @@ namespace Rz3
                 int idx = i;
                 t.Controls.Add(new Label { Text = MapTable.InputNames[i], TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, i + 1);
 
-                ComboBox cb = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+                ComboBox cb = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Tag = "What this button outputs: a keyboard key, mouse button, DPI action, profile switch, media key, lighting toggle or side-scroll. The Value column picks the concrete key." };
                 cb.Items.AddRange(OutTypes.Names);
                 cb.SelectedIndex = 0;
                 _typeBox[i] = cb;
                 t.Controls.Add(cb, 1, i + 1);
 
-                ComboBox pb = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+                ComboBox pb = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Tag = "The concrete value for this row's output type - the pick list follows the type you chose (keys, mouse actions, media, DPI actions, ...)." };
                 _paramBox[i] = pb;
                 t.Controls.Add(pb, 2, i + 1);
 
-                CheckBox hs = new CheckBox { Dock = DockStyle.Fill };
+                CheckBox hs = new CheckBox { Dock = DockStyle.Fill, Tag = "Hypershift row marker: this record belongs to the Hypershift layer (hold-shift). Tick it to redefine what the button does while Hypershift is held." };
                 _hsBox[i] = hs;
                 t.Controls.Add(hs, 3, i + 1);
 
                 FlowLayoutPanel mods = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 2, 0, 0) };
                 _modBox[i] = new CheckBox[Modifiers.Bits.Length];
+                string[] modNames = new string[] { "Ctrl", "Shift", "Alt", "Win" };
                 for (int m = 0; m < Modifiers.Bits.Length; m++)
                 {
-                    CheckBox mc = new CheckBox { Text = Modifiers.Labels[m], Width = 34, Height = 22, Margin = new Padding(0, 1, 2, 0), AutoSize = false };
+                    CheckBox mc = new CheckBox { Text = Modifiers.Labels[m], Width = 34, Height = 22, Margin = new Padding(0, 1, 2, 0), AutoSize = false, Tag = "Hold " + modNames[m] + " while this button sends its key (the Value column picks the key). Tick every modifier the combination needs." };
                     mc.CheckedChanged += delegate { if (!_loading) _dirty[idx] = true; };
                     _modBox[i][m] = mc;
                     mods.Controls.Add(mc);
                 }
                 t.Controls.Add(mods, 4, i + 1);
 
-                ComboBox sc = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+                ComboBox sc = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Tag = "One-click presets: a Windows shortcut (Win+D, Alt+Tab, ...) or a host-action trigger (F13..F24) fills the row's columns above. '(none)' leaves them manual." };
                 sc.Items.Add("(none)");
                 sc.Items.AddRange(WinShortcuts.Names);
                 for (int hslot = 0; hslot < HostTrigger.Count; hslot++)
@@ -811,9 +1032,21 @@ namespace Rz3
                 pb.SelectedIndexChanged += delegate { if (!_loading) _dirty[idx] = true; };
             }
 
-            _hsMode = new CheckBox { Text = "Edit Hypershift layer (the checkbox in the row marks the record as Hypershift)", Dock = DockStyle.Top, Height = 24 };
+            _hsMode = new CheckBox { Text = "Edit Hypershift layer (the checkbox in the row marks the record as Hypershift)", Dock = DockStyle.Top, Height = 24, Tag = "Switches the whole table between the normal layer and the Hypershift layer (hold-shift). The tick box in each row marks which layer a record belongs to." };
             _hsMode.CheckedChanged += delegate { _mode = (byte)(_hsMode.Checked ? 1 : 0); LoadMappings(); RefreshClutchField(); };
+            // The Buttons tab's own primary action lives HERE now (1.8.1), not in the footer:
+            // "Write mappings to device" belongs to the mapping table, and the "only rows I
+            // changed" filter is a view option of this table. Both sit in one action row,
+            // above the table, next to the Hypershift toggle.
+            FlowLayoutPanel actions = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 38, WrapContents = false, Padding = new Padding(12, 6, 0, 0), BackColor = SystemColors.Control };
+            Button writeMap = MkPrimary("Write mappings to device",
+                "Writes every changed mapping row of the selected profile into the mouse firmware. Mappings live in the profile, so they survive unplugging.",
+                delegate { ApplyMap(); });
+            _onlyDirty = new CheckBox { Text = "Only rows I changed", Width = 170, Checked = true, Margin = new Padding(6, 4, 0, 0), Tag = "Buttons table filter: ticked shows only the rows you edited; unticked shows the whole mapping table." };
+            actions.Controls.Add(writeMap);
+            actions.Controls.Add(_onlyDirty);
             p.Controls.Add(t);
+            p.Controls.Add(actions);
             p.Controls.Add(_hsMode);
             p.Controls.Add(_btnBanner);
             return p;
@@ -824,13 +1057,14 @@ namespace Rz3
         TabPage BuildProfileSettingsPage()
         {
             TabPage p = new TabPage("Profile settings");
+            p.Name = "tab.profile-settings";
             TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(12) };
             for (int i = 0; i < 12; i++) t.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-            _dpi = new NumericUpDown { Minimum = 100, Maximum = 35000, Value = 1000, Increment = 100, Width = 120 };
-            _clutchDpi = new NumericUpDown { Minimum = 100, Maximum = 35000, Value = 400, Increment = 50, Width = 120 };
+            _dpi = new NumericUpDown { Minimum = 100, Maximum = 35000, Value = 1000, Increment = 100, Width = 120, Tag = "The DPI the mouse sensor actually uses for the selected profile (100-35000). 'Apply profile settings' writes it and reads it back." };
+            _clutchDpi = new NumericUpDown { Minimum = 100, Maximum = 35000, Value = 400, Increment = 50, Width = 120, Tag = "The DPI the clutch button drops to while pinched. It is the clutch button's own mapping record in this profile and layer; Apply writes it and reads it back." };
             // The clutch value only exists inside the clutch button's mapping record. Editing the
             // number used to change nothing on the device unless the row was also marked dirty
             // on the Buttons tab, so the field silently reverted on the next read. Editing it is
@@ -843,10 +1077,10 @@ namespace Rz3
             };
             // Polling rates are the firmware's own enum (100..1000) plus the high-speed family
             // (2000..8000) when this unit answers the HyperPolling command. Filled on connect.
-            _poll = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
+            _poll = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120, Tag = "Polling rate: how many reports per second the mouse sends. The list is filled on connect (100-1000, plus 2000-8000 when this unit answers HyperPolling)." };
             _poll.Items.AddRange(new object[] { "1000", "500", "333", "250", "200", "125", "100" });
             _poll.SelectedIndex = 0;
-            _debounce = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 4, Width = 80 };
+            _debounce = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 4, Width = 80, Tag = "Debounce (ms): how long a click must settle before it counts. This firmware revision answers 0x05 (unsupported), so the value is informational." };
 
             _dpiLabel = new Label { Text = "DPI", Dock = DockStyle.Fill };
             AddRow(t, 0, "", _dpi);
@@ -868,6 +1102,7 @@ namespace Rz3
             Label note = new Label
             {
                 Dock = DockStyle.Fill,
+                ForeColor = SystemColors.GrayText,
                 Text = "Read from and written to the selected profile only. The mouse keeps DPI and polling " +
                        "per profile, so no activation is needed; the active profile is not touched. " +
                        "Clutch DPI is the clutch button's own assignment in the same profile and layer; " +
@@ -875,12 +1110,11 @@ namespace Rz3
             };
             t.Controls.Add(note, 1, 5);
 
-            Button b = new Button { Text = "Apply profile settings", Width = 200, Height = 26 };
-            b.Click += delegate { ApplyProfileSettings(); };
+            Button b = MkPrimary("Apply profile settings", "Write DPI, clutch DPI, polling rate and debounce into the selected profile. Each value is read back after writing, so the dialog reports what the mouse really kept.", delegate { ApplyProfileSettings(); });
             t.Controls.Add(new Label { Text = "" }, 0, 6);
             t.Controls.Add(b, 1, 6);
 
-            Button cyc = new Button { Text = "Assign bottom profile button: next profile (every profile)", Width = 340, Height = 26 };
+            Button cyc = new Button { Text = "Assign bottom profile button: next profile (every profile)", Width = 340, Height = 26, Tag = "Write NEXT PROFILE into the bottom button of every profile, both layers: pressing it always advances and the chain wraps around the whole set." };
             cyc.Click += delegate { AssignProfileCycle(); };
             t.Controls.Add(new Label { Text = "" }, 0, 7);
             t.Controls.Add(cyc, 1, 7);
@@ -888,6 +1122,7 @@ namespace Rz3
             Label cycNote = new Label
             {
                 Dock = DockStyle.Fill,
+                ForeColor = SystemColors.GrayText,
                 Text = "Writes NEXT PROFILE into the bottom button of every profile, both layers: " +
                        "each profile's button calls the next one, so pressing it always advances and " +
                        "the chain wraps around the whole set."
@@ -901,9 +1136,9 @@ namespace Rz3
             AddRow(t, 9, "Stored as", _pollIdLbl);
 
             FlowLayoutPanel mrow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            Button m1 = MkButton("Measure current rate", delegate { MeasureCurrentRate(); });
+            Button m1 = MkButton("Measure current rate", "Counts real HID reports for ~2.5 s while you move the mouse - the truth about the selected polling rate, because the firmware echoes back any id it is given. The result also keeps the 'Stored as' line honest.", delegate { MeasureCurrentRate(); });
             m1.Width = 155;
-            Button m2 = MkButton("Calibrate all ids", delegate { CalibrateRates(); });
+            Button m2 = MkButton("Calibrate all ids", "One-time per firmware unit: walks every polling id (~30 s) and records what this mouse really does at each, so the combo and 'Stored as' tell the truth for every setting. Keep the mouse moving; the original setting is restored at the end.", delegate { CalibrateRates(); });
             m2.Width = 130;
             mrow.Controls.Add(m1);
             mrow.Controls.Add(m2);
@@ -913,6 +1148,7 @@ namespace Rz3
             Label rateNote = new Label
             {
                 Dock = DockStyle.Fill,
+                ForeColor = SystemColors.GrayText,
                 Text = "Measurement counts real HID reports through Raw Input, so keep moving the mouse " +
                        "while it runs. A still mouse reports 0/s at every rate."
             };
@@ -924,26 +1160,27 @@ namespace Rz3
             return p;
         }
 
+        // 1.8.0: this page used to be "Device (global)" with two sub-tabs (Scroll feel, Power).
+        // The Power sub-tab duplicated the standalone Power tab - including re-assigning the tray
+        // checkboxes the Power tab also creates - so the sub-tabs are gone: Scroll feel is its own
+        // tab and everything power/battery/tray lives in "Power & battery".
         TabPage BuildDevicePage()
         {
-            TabPage p = new TabPage("Device (global)");
-            p.Controls.Add(Banner("Global - stored on the device, shared by every profile", false));
-            TabControl sub = new TabControl { Dock = DockStyle.Fill };
-
-            TabPage sp = new TabPage("Scroll feel");
+            TabPage p = new TabPage("Scroll feel");
+            p.Name = "tab.scroll";
             TableLayoutPanel st = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(12) };
             st.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
             st.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             for (int i = 0; i < 10; i++) st.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
 
-            _scrollMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160 };
+            _scrollMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160, Tag = "Tactile = stepped, Free spin = endless, Micro tactile = fine steps. A button bound to the mode switch makes the firmware ignore Smart reel." };
             _scrollMode.Items.AddRange(new object[] { "Tactile", "Free spin", "Micro tactile" });
             _scrollMode.SelectedIndexChanged += delegate { UpdateScrollUi(); };
-            _smartReelOn = new CheckBox { Text = "Smart reel", Width = 160 };
+            _smartReelOn = new CheckBox { Text = "Smart reel", Width = 160, Tag = "Smart reel: the wheel switches to free spin when you spin it fast, and back to tactile steps when you stop. Greyed out while the mode is Free spin." };
             _smartReelOn.CheckedChanged += delegate { UpdateScrollUi(); };
-            _smartReel = new TrackBar { Minimum = 0, Maximum = 4, Value = 2, Width = 260, TickFrequency = 1 };
-            _scrollAccel = new CheckBox { Text = "Virtual scroll acceleration", Width = 260 };
-            _accelLevel = new TrackBar { Minimum = 0, Maximum = 4, Value = 2, Width = 260, TickFrequency = 1 };
+            _smartReel = new TrackBar { Minimum = 0, Maximum = 4, Value = 2, Width = 260, TickFrequency = 1, Tag = "How fast a spin counts as 'fast' for the automatic free-spin switch (0 = switches very early, 4 = only very fast spins)." };
+            _scrollAccel = new CheckBox { Text = "Virtual scroll acceleration", Width = 260, Tag = "Scroll faster the harder you spin the wheel (virtual acceleration). Off = one notch always scrolls the same amount." };
+            _accelLevel = new TrackBar { Minimum = 0, Maximum = 4, Value = 2, Width = 260, TickFrequency = 1, Tag = "How strongly virtual acceleration reacts to a fast spin (0-4)." };
 
             AddRow(st, 0, "Scroll mode", _scrollMode);
             AddRow(st, 1, "", _smartReelOn);
@@ -951,60 +1188,23 @@ namespace Rz3
             AddRow(st, 3, "", _scrollAccel);
             AddRow(st, 4, "Acceleration strength (0-4)", _accelLevel);
 
-            _scrollHint = new Label { Dock = DockStyle.Fill, Text = "" };
+            _scrollHint = new Label { Dock = DockStyle.Fill, ForeColor = SystemColors.GrayText, Text = "" };
             st.Controls.Add(_scrollHint, 1, 5);
             st.SetColumnSpan(_scrollHint, 2);
 
-            _clearToggle = new Button { Text = "Clear scroll-mode switch", Width = 340, Height = 24, Visible = false };
+            _clearToggle = new Button { Text = "Clear scroll-mode switch", Width = 340, Height = 24, Visible = false, Tag = "Remove the button bindings that switch the scroll mode, so Smart reel is honoured again (the tab warns when a binding ignores it)." };
             _clearToggle.Click += delegate { ClearModeToggle(); };
             st.Controls.Add(_clearToggle, 1, 6);
 
-            Button bs = new Button { Text = "Apply scroll settings", Width = 200, Height = 26 };
-            bs.Click += delegate { ApplyScroll(); };
+            Button bs = MkPrimary("Apply scroll settings", "Write the scroll mode, smart reel sensitivity and acceleration into the mouse, then read them back and report what it kept.", delegate { ApplyScroll(); });
             st.Controls.Add(new Label { Text = "" }, 0, 7);
             st.Controls.Add(bs, 1, 7);
-            sp.Controls.Add(st);
-
-
-            TabPage pp = new TabPage("Power");
-            TableLayoutPanel pt = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(12) };
-            pt.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
-            pt.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            for (int i = 0; i < 8; i++) pt.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-
-            _charge = new Label { Text = "", Width = 400 };
-            _lowBat = new NumericUpDown { Minimum = 5, Maximum = 100, Value = 15, Width = 80 };
-            _idle = new NumericUpDown { Minimum = 60, Maximum = 900, Value = 300, Increment = 60, Width = 80 };
-            Button refresh = new Button { Text = "Refresh battery", Width = 150, Height = 24 };
-            refresh.Click += delegate { RefreshBattery(); };
-            AddRow(pt, 0, "Battery", _charge);
-            AddRow(pt, 1, "", refresh);
-            AddRow(pt, 2, "Low battery warning (%)", _lowBat);
-            AddRow(pt, 3, "Sleep idle time (s)", _idle);
-            Button bp = new Button { Text = "Apply power settings", Width = 200, Height = 26 };
-            bp.Click += delegate { ApplyPower(); };
-            pt.Controls.Add(new Label { Text = "" }, 0, 4);
-            pt.Controls.Add(bp, 1, 4);
-
-            // Tray options: the icon can carry the charge level, and/or the tooltip can say it.
-            _trayBattIcon = new CheckBox { Text = "Show battery level on the tray icon", Checked = _trayShowBattery, Width = 320 };
-            _trayBattIcon.CheckedChanged += delegate { SetTrayOption(true, _trayBattIcon.Checked); };
-            _trayBattTip = new CheckBox { Text = "Show battery in the tray tooltip", Checked = _trayShowTip, Width = 320 };
-            _trayBattTip.CheckedChanged += delegate { SetTrayOption(false, _trayBattTip.Checked); };
-            AddRow(pt, 5, "Tray", _trayBattIcon);
-            AddRow(pt, 6, "", _trayBattTip);
-            Label trayHint = new Label
-            {
-                Dock = DockStyle.Fill,
-                Text = "Closing the window keeps Rz3 running only in --tray mode; the tray menu can open the " +
-                       "window, switch these options and start Rz3 with Windows."
-            };
-            pt.Controls.Add(trayHint, 1, 7);
-            pp.Controls.Add(pt);
-
-            sub.TabPages.Add(sp);
-            sub.TabPages.Add(pp);
-            p.Controls.Add(sub);
+            p.Controls.Add(st);
+            // The banner is added AFTER the Fill content: WinForms docks children in reverse
+            // order, so the last-added Top banner claims the strip first and the Fill table
+            // takes what is left. Added first (the old order), the banner covered the table's
+            // first rows - the "header covers buttons" report.
+            p.Controls.Add(Banner("Global - stored on the device, shared by every profile", false));
             UpdateScrollUi();
             return p;
         }
@@ -1014,6 +1214,7 @@ namespace Rz3
         TabPage BuildLightingPage()
         {
             TabPage lp = new TabPage("Lighting");
+            lp.Name = "tab.lighting";
             // Two pages instead of one long one: the per-profile colour and the battery ramp are
             // different jobs and used to be stacked into a single crowded table.
             TabControl sub = new TabControl { Dock = DockStyle.Fill };
@@ -1023,8 +1224,35 @@ namespace Rz3
             lp.Controls.Add(sub);
             _rgbBanner = Banner("Stored inside profile", true);
             lp.Controls.Add(_rgbBanner);
+            // The banner sits above BOTH sub-tabs, so it must not lie about the one the user is
+            // on: Profile colour is per profile (green), Battery colours is a master setting
+            // for every profile (orange). Switch the banner with the sub-tab selection.
+            sub.SelectedIndexChanged += delegate { UpdateLightingBannerText(); };
             FillPresetCombo();
             return lp;
+        }
+
+        // One voice for every per-profile header (1.8.1): name the edited profile in the
+        // Buttons / Profile settings / Lighting banners AND the footer badge, all at once.
+        // Called from the constructor (initial paint), SelectProfile and after LoadProfiles.
+        void UpdateProfileHeaders()
+        {
+            string tag = "Profile " + _profile + " - " + DisplayName(_profile);
+            string txt = "Editing " + tag + "  -  changes follow this profile";
+            if (_btnBanner != null) _btnBanner.Text = txt;
+            if (_profBanner != null) _profBanner.Text = txt;
+            UpdateLightingBannerText();
+            if (_profBadge != null) _profBadge.Text = "\u25CF Editing: " + tag;
+        }
+
+        void UpdateLightingBannerText()
+        {
+            if (_rgbBanner == null || _lightTabs == null) return;
+            bool battery = _lightTabs.SelectedIndex == 1;
+            _rgbBanner.BackColor = battery ? Color.FromArgb(252, 241, 220) : Color.FromArgb(226, 240, 226);
+            _rgbBanner.Text = battery
+                ? "Master - the battery colour ramp applies to every profile"
+                : "Editing Profile " + _profile + " - " + DisplayName(_profile) + "  -  changes follow this profile";
         }
 
         TabPage BuildProfileColourPage()
@@ -1042,21 +1270,22 @@ namespace Rz3
                 Font = new Font("Segoe UI", 9f, FontStyle.Bold),
                 Text = "profile -"
             };
-            _zone = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200 };
+            _zone = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200, Tag = "Which LEDs the effect applies to: all zones, or one of the three. Battery-owned LEDs are locked and point at the Battery colours sub-tab." };
             _zone.Items.AddRange(new object[] { "All zones", "Scroll wheel", "Logo", "Base light (underglow)" });
             _zone.SelectedIndex = 0;
             _zone.SelectedIndexChanged += delegate { if (!_rgbLoading) { RefreshLightingTab(); UpdateZoneOwnershipUi(); } };
-            _effect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
+            _effect = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240, Tag = "The lighting effect for this profile: static, breathing, spectrum cycle, wave, reactive glow on click, or a custom frame." };
             _effect.Items.AddRange(new object[] {
                 "Off", "Static colour", "Breathing (colour)", "Breathing (random)",
                 "Spectrum", "Wave", "Reactive (glow on click)", "Custom frame (single colour)" });
             _effect.SelectedIndex = 1;
-            _dir = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
+            _dir = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120, Tag = "Wave direction: which way the wave travels across the LEDs (only meaningful for the Wave effect)." };
             _dir.Items.AddRange(new object[] { "Left", "Right", "Down" });
             _dir.SelectedIndex = 0;
-            _effRate = new NumericUpDown { Minimum = 1, Maximum = 255, Value = 40, Width = 80 };
-            _bright = new TrackBar { Minimum = 0, Maximum = 100, Value = 60, Width = 300, TickFrequency = 10 };
-            _colorBtn = new Button { Text = "Colour...", Width = 120 };
+            _effRate = new NumericUpDown { Minimum = 1, Maximum = 255, Value = 40, Width = 80, Tag = "Effect speed (1-255): how fast breathing / wave / reactive animate." };
+            _bright = new TrackBar { Minimum = 0, Maximum = 100, Value = 60, Width = 300, TickFrequency = 10, Tag = "Overall LED brightness (0-100) for this profile. While the mouse runs on battery it is clamped to the firmware's 'max brightness on battery'." };
+            _colorBtn = new Button { Text = "Colour...", Width = 120, Tag = "Pick the colour the static / breathing / reactive effects use. The button itself shows the current colour." };
+            _colorBtn.BackColor = _effectColor;   // swatch from the start: StyleAction then skips it
             _colorBtn.Click += delegate
             {
                 ColorDialog d = new ColorDialog();
@@ -1077,11 +1306,11 @@ namespace Rz3
             AddRow(lt, 6, "Colour", _colorBtn);
 
             FlowLayoutPanel prow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            _rgbPreset = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 185 };
-            Button pa = MkButton("Apply preset", delegate { ApplyPreset(); });
+            _rgbPreset = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 185, Tag = "A saved colour/effect preset (stored in rz3_rgb.json). Select one and press 'Apply preset' to put it on this profile." };
+            Button pa = MkButton("Apply preset", "Apply the selected preset's colour and effect to this profile (the lighting record of the selected profile).", delegate { ApplyPreset(); });
             pa.Width = 105;
-            _rgbPresetName = new TextBox { Width = 125, Margin = new Padding(8, 3, 3, 0) };
-            Button ps = MkButton("Save colour as preset", delegate { SavePresetFromUi(); });
+            _rgbPresetName = new TextBox { Width = 125, Margin = new Padding(8, 3, 3, 0), Tag = "The name 'Save colour as preset' stores the current controls under." };
+            Button ps = MkButton("Save colour as preset", "Store the current controls as a named preset in rz3_rgb.json, so you can reuse the colour later.", delegate { SavePresetFromUi(); });
             ps.Width = 145;
             prow.Controls.Add(_rgbPreset);
             prow.Controls.Add(pa);
@@ -1094,6 +1323,7 @@ namespace Rz3
             {
                 Dock = DockStyle.Fill,
                 Checked = _rgbOverrideSaved,
+                Tag = "Dominant mode: Rz3 re-applies this profile's lighting every 2 s so other RGB software cannot change it. Press Apply once to record the lighting you want kept.",
                 Text = "Keep this lighting - re-apply when another RGB program changes it"
             };
             _rgbOverride.CheckedChanged += delegate
@@ -1111,13 +1341,13 @@ namespace Rz3
             _rgbLive = new CheckBox
             {
                 Dock = DockStyle.Fill,
+                Tag = "Live preview: the LEDs show the effect immediately, but nothing is stored in the profile until you press Apply lighting.",
                 Text = "Live preview only - show the LEDs without storing it in the profile"
             };
             lt.Controls.Add(new Label { Text = "Preview", TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, 9);
             lt.Controls.Add(_rgbLive, 1, 9);
 
-            Button bl = new Button { Text = "Apply lighting", Width = 200, Height = 26 };
-            bl.Click += delegate { ApplyLighting(); };
+            Button bl = MkPrimary("Apply lighting", "Write this profile's lighting record (zone, effect, rate, brightness, colour) into the firmware. Battery-owned LEDs are skipped.", delegate { ApplyLighting(); });
             lt.Controls.Add(new Label { Text = "" }, 0, 10);
             lt.Controls.Add(bl, 1, 10);
 
@@ -1127,17 +1357,15 @@ namespace Rz3
             Label ln = new Label
             {
                 AutoSize = true,
-                MaximumSize = new Size(520, 0),   // wrap inside the cell, leave room for the button
+                MaximumSize = new Size(520, 0),   // wrap inside the cell
                 Margin = new Padding(0, 5, 10, 0),
+                ForeColor = SystemColors.GrayText,
                 Text = "One lighting record per profile; presets and Dominant mode live in rz3_rgb.json."
             };
             _zoneBattNote = ln;
-            _zoneBattGo = new Button { Text = "Open Battery colours", Width = 165, Height = 24, Visible = false };
-            _zoneBattGo.Click += delegate { if (_lightTabs != null) _lightTabs.SelectedIndex = 1; };
-            FlowLayoutPanel noteRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            noteRow.Controls.Add(ln);
-            noteRow.Controls.Add(_zoneBattGo);
-            lt.Controls.Add(noteRow, 1, 12);
+            // 1.8.2: the "Open Battery colours" shortcut button is gone - it only jumped to the
+            // sibling sub-tab, and the note under the locked controls already says where to go.
+            lt.Controls.Add(ln, 1, 12);
 
             lp.Controls.Add(lt);
             return lp;
@@ -1160,6 +1388,7 @@ namespace Rz3
             {
                 Dock = DockStyle.Fill,
                 Checked = _rgbBattSaved,
+                Tag = "Master switch for the battery-colour ramp: the ticked LEDs follow the battery state in every profile.",
                 Text = "Enable battery colours"
             };
             _rgbBattOn.CheckedChanged += delegate
@@ -1195,6 +1424,7 @@ namespace Rz3
             {
                 Dock = DockStyle.Fill,
                 Checked = _battGradient,
+                Tag = "Blend the colour smoothly between battery steps (no jump at thresholds). Off = the LED snaps at each threshold.",
                 Text = "Blend the colour smoothly between the steps (no jump at the thresholds)"
             };
             _battGrad.CheckedChanged += delegate
@@ -1210,7 +1440,7 @@ namespace Rz3
 
             FlowLayoutPanel nrow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 3, 0, 0) };
             nrow.Controls.Add(new Label { Text = "Brightness", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
-            _battBright = new NumericUpDown { Minimum = 0, Maximum = 100, Value = _battBrightness, Width = 60 };
+            _battBright = new NumericUpDown { Minimum = 0, Maximum = 100, Value = _battBrightness, Width = 60, Tag = "LED brightness (%) the battery ramp writes at (master setting, every profile)." };
             _battBright.ValueChanged += delegate
             {
                 if (_rgbLoading) return;
@@ -1220,7 +1450,7 @@ namespace Rz3
             };
             nrow.Controls.Add(_battBright);
             nrow.Controls.Add(new Label { Text = "   Medium from %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
-            _battMidPct = new NumericUpDown { Minimum = 10, Maximum = 95, Value = _battMidThreshold, Width = 55 };
+            _battMidPct = new NumericUpDown { Minimum = 10, Maximum = 95, Value = _battMidThreshold, Width = 55, Tag = "Battery % from which the 'medium' (amber) band starts - between the low and high thresholds." };
             _battMidPct.ValueChanged += delegate
             {
                 if (_rgbLoading) return;
@@ -1230,7 +1460,7 @@ namespace Rz3
             };
             nrow.Controls.Add(_battMidPct);
             nrow.Controls.Add(new Label { Text = "   Low from %", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
-            _battLowPct = new NumericUpDown { Minimum = 1, Maximum = 80, Value = _battLowThreshold, Width = 55 };
+            _battLowPct = new NumericUpDown { Minimum = 1, Maximum = 80, Value = _battLowThreshold, Width = 55, Tag = "Battery % from which the 'low' (red) band starts." };
             _battLowPct.ValueChanged += delegate
             {
                 if (_rgbLoading) return;
@@ -1240,7 +1470,7 @@ namespace Rz3
             };
             nrow.Controls.Add(_battLowPct);
             nrow.Controls.Add(new Label { Text = "   Check every", TextAlign = ContentAlignment.MiddleLeft, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
-            _battCheckEvery = new NumericUpDown { Minimum = 2, Maximum = 300, Value = _battCheckSec, Width = 55 };
+            _battCheckEvery = new NumericUpDown { Minimum = 2, Maximum = 300, Value = _battCheckSec, Width = 55, Tag = "How often (seconds) Rz3 inspects the live LEDs for drift and re-applies the battery decision. Lower = more responsive, more HID traffic." };
             _battCheckEvery.ValueChanged += delegate
             {
                 if (_rgbLoading) return;
@@ -1254,7 +1484,7 @@ namespace Rz3
             bt.Controls.Add(nrow, 1, 4);
 
             FlowLayoutPanel arow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-            _battApply = MkButton("Apply now", delegate { BatteryColourTick(true); });
+            _battApply = MkPrimary("Apply now", "Re-run the battery colour decision and push it to the LEDs immediately, without waiting for the next check interval.", delegate { BatteryColourTick(true); });
             arow.Controls.Add(_battApply);
             bt.Controls.Add(new Label { Text = "", Dock = DockStyle.Fill }, 0, 5);
             bt.Controls.Add(arow, 1, 5);
@@ -1266,6 +1496,7 @@ namespace Rz3
             _battNote = new Label
             {
                 Dock = DockStyle.Fill,
+                ForeColor = SystemColors.GrayText,
                 Text = "MASTER settings: they apply to every profile. Only the ticked LEDs change; for the rest the profile keeps its own colour.\n" +
                        "Charging/full need the cable or dock; through the dongle the level decides."
             };
@@ -1285,6 +1516,7 @@ namespace Rz3
                 Height = 26,
                 TextAlign = ContentAlignment.MiddleLeft,
                 Padding = new Padding(12, 0, 0, 0),
+                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
                 BackColor = perProfile ? Color.FromArgb(226, 240, 226) : Color.FromArgb(252, 241, 220)
             };
             l.Text = perProfile ? (prefix + "  -  changes follow the selected profile") : prefix;
@@ -1294,16 +1526,19 @@ namespace Rz3
         TabPage BuildRawPage()
         {
             TabPage p = new TabPage("Raw command");
+            p.Name = "tab.raw";
             Panel top = new Panel { Dock = DockStyle.Top, Height = 40 };
-            _rawCls = new ComboBox { Left = 10, Top = 8, Width = 90, DropDownStyle = ComboBoxStyle.DropDown };
+            _rawCls = new ComboBox { Left = 10, Top = 8, Width = 90, DropDownStyle = ComboBoxStyle.DropDown, Tag = "HID feature class: 0x02 mappings, 0x04 DPI/polling, 0x05 profiles, 0x07 power, 0x0F lighting." };
             _rawCls.Items.AddRange(new object[] { "0x02", "0x05", "0x04", "0x07", "0x0F" });
             _rawCls.Text = "0x02";
-            _rawCmd = new ComboBox { Left = 106, Top = 8, Width = 90, DropDownStyle = ComboBoxStyle.DropDown };
+            _rawCmd = new ComboBox { Left = 106, Top = 8, Width = 90, DropDownStyle = ComboBoxStyle.DropDown, Tag = "Command inside the class (e.g. 0x8E read a mapping page, 0x0C write one mapping row)." };
             _rawCmd.Items.AddRange(new object[] { "0x0C", "0x8E", "0x85", "0x80", "0x84" });
             _rawCmd.Text = "0x8E";
-            _rawArgs = new TextBox { Left = 202, Top = 8, Width = 380, Text = "1 0 0" };
-            Button send = new Button { Text = "Send", Left = 590, Top = 7, Width = 90 };
-            send.Click += delegate { SendRaw(); };
+            _rawArgs = new TextBox { Left = 202, Top = 8, Width = 380, Text = "1 0 0", Tag = "Arguments as a space-separated byte list, e.g. '1 0 0'." };
+            Button send = MkPrimary("Send", "Send the class / cmd / args above as a raw HID feature request and print the device's reply below - the lab page's one button.", delegate { SendRaw(); });
+            send.Left = 590;
+            send.Top = 7;
+            send.Margin = new Padding(0);
             top.Controls.Add(_rawCls); top.Controls.Add(_rawCmd); top.Controls.Add(_rawArgs); top.Controls.Add(send);
             _rawOut = new TextBox { Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 9f) };
             p.Controls.Add(_rawOut);
@@ -1894,8 +2129,11 @@ namespace Rz3
             _nameBox.Text = name ?? "";
             string shown = DisplayName(_profile);
             string tag = "Profile " + _profile + " - " + shown;
-            if (_btnBanner != null) _btnBanner.Text = "Stored inside " + tag + "  -  changes follow this profile";
-            if (_profBanner != null) _profBanner.Text = "Stored inside " + tag;
+            // One voice for every per-profile header: the Buttons / Profile settings / Lighting
+            // banners and the footer badge all name the edited profile together (1.8.1 - before
+            // this the Lighting banner stayed generic while the others named it after a
+            // selection, and the footer had no profile at all).
+            UpdateProfileHeaders();
             _status.Text = (_connText.Length > 0 ? _connText + "   |   " : "") + "Editing " + tag;
             if (_currentLbl != null) _currentLbl.Text = "Current profile: " + tag;
             // Each load is guarded on its own: a single device read that fails while the mouse is
@@ -1910,6 +2148,9 @@ namespace Rz3
             RefreshLightingTab(gen);
             _battEditing = _profile;
             try { RefreshBatteryTab(); } catch { }
+            // 1.8.1: selecting a profile IS activating it on the mouse. The write runs after the
+            // UI load, so a refused activation (asleep mouse) never leaves the tabs half-filled.
+            ActivateSelected();
         }
 
         // Name shown for a profile: device name, else the locally remembered name.
@@ -2518,15 +2759,26 @@ namespace Rz3
             _tempSwitch = false;
         }
 
-        async void ActivateProfile()
+        // 1.8.1: selecting a profile in the list IS activating it on the mouse - the separate
+        // Activate button was redundant and is gone. The [active] markers refresh immediately
+        // after a successful write; a refusal lands on the footer status line instead of a
+        // dialog (the tabs still edit the selected profile either way).
+        async void ActivateSelected()
         {
             if (_dev == null) return;
             byte prof = _profile;
-            DeviceResult r = await RunOnDeviceAsync("activate-profile", delegate(Rz2.IRzDevice dev)
+            if (CurrentActiveProfile() == prof) { PushWantedDpi(); return; }   // already active
+            DeviceResult r = await RunOnDeviceAsync("activate-selected", delegate(Rz2.IRzDevice dev)
             {
                 return dev.SetActiveProfile(prof) ? DeviceResult.Success("done") : DeviceResult.Fail("activation refused");
             });
-            if (!r.Ok) { MessageBox.Show(r.Message == "activation refused" ? "Activation refused." : "Error: " + r.Message); return; }
+            if (!r.Ok)
+            {
+                _status.Text = r.Message == "activation refused"
+                    ? "Activation refused (the mouse may be asleep). The tabs still edit profile " + prof + " - wake it and press Reconnect."
+                    : "Activation failed: " + r.Message;
+                return;
+            }
             // The active profile is known (we just set it): refresh the [active] markers now
             // instead of waiting for the next device poll.
             _activeProfile = prof;
@@ -2537,10 +2789,7 @@ namespace Rz3
                 _profiles.Items[i] = pid + ": " + DisplayName(pid) + (pid == prof ? "   [active]" : "");
             }
             _loading = false;
-            SelectProfile();
-            LoadProfiles();
             PushWantedDpi();
-            MessageBox.Show("Profile " + prof + " is now active.");
         }
 
         // Fresh id list straight from the device (the cached list can be stale after sleep).
@@ -2972,6 +3221,7 @@ namespace Rz3
         }
 
         void ApplyProfileSettings() { ApplyProfileSettings(false); }
+        async void ApplyProfileSettings(bool quiet) { await ApplyProfileSettingsCore(quiet); }
 
         string _lastApply;
 
@@ -3061,10 +3311,12 @@ namespace Rz3
             if (!quiet) MessageBox.Show(msg);
         }
 
-        async void ApplyProfileSettings(bool quiet)
+        // Awaitable core (1.8.1): SaveAll runs the same write quietly and reports once at the
+        // end; the tab's own Apply button runs it with its dialog.
+        async Task<DeviceResult> ApplyProfileSettingsCore(bool quiet)
         {
-            if (_lab) { ApplyProfileSettingsRaw(quiet); return; }
-            if (_dev == null) { if (!quiet) MessageBox.Show("Device not connected."); return; }
+            if (_lab) { ApplyProfileSettingsRaw(quiet); return DeviceResult.Success("done"); }
+            if (_dev == null) { if (!quiet) MessageBox.Show("Device not connected."); return DeviceResult.Fail("no device"); }
             ushort v = (ushort)_dpi.Value;
             string pollText = _poll.SelectedItem as string;
             byte debounceVal = (byte)_debounce.Value;
@@ -3099,7 +3351,7 @@ namespace Rz3
                 catch (Exception ex) { return DeviceResult.Fail(ex.Message); }
                 return DeviceResult.Success("done");
             });
-            if (!r.Ok) { if (!quiet) MessageBox.Show("Error: " + r.Message); return; }
+            if (!r.Ok) { if (!quiet) MessageBox.Show("Error: " + r.Message); return r; }
             // Clutch bookkeeping that used to happen inline (UI thread).
             if (clutch > 0 && ci >= 0)
             {
@@ -3113,6 +3365,7 @@ namespace Rz3
                 }
             }
             FinishProfileSettingsUi(quiet, verified, pollBack, hz, clutch);
+            return DeviceResult.Success("done");
         }
 
         // Scroll mode and smart reel are not alternatives: smart reel is the automatic switch to
@@ -3220,9 +3473,13 @@ namespace Rz3
         }
 
 
-        async void ApplyScroll()
+        async void ApplyScroll() { await ApplyScrollCore(false); }
+
+        // Awaitable core (1.8.1): SaveAll runs the same write quietly and reports once at the
+        // end; the tab's own Apply button runs it with its dialog.
+        async Task<DeviceResult> ApplyScrollCore(bool quiet)
         {
-            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            if (_dev == null) { if (!quiet) MessageBox.Show("Device not connected."); return DeviceResult.Fail("no device"); }
             int mode = Math.Max(0, _scrollMode.SelectedIndex);
             bool free = mode == 1;
             byte thr = (byte)_smartReel.Value;
@@ -3245,27 +3502,17 @@ namespace Rz3
                 srBack = dev.GetSmartReel();
                 return DeviceResult.Success("done");
             });
-            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
-            MessageBox.Show("Scroll settings written.\n\nRead back: mode " +
-                (modeBack == 1 ? "Free spin" : modeBack == 2 ? "Micro tactile" : "Tactile") +
-                ", smart reel " + (srBack ? "on" : "off") + ".");
+            if (!r.Ok) { if (!quiet) MessageBox.Show("Error: " + r.Message); return r; }
+            if (!quiet)
+                MessageBox.Show("Scroll settings written.\n\nRead back: mode " +
+                    (modeBack == 1 ? "Free spin" : modeBack == 2 ? "Micro tactile" : "Tactile") +
+                    ", smart reel " + (srBack ? "on" : "off") + ".");
+            return DeviceResult.Success("done");
         }
 
-
-        async void ApplyPower()
-        {
-            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
-            int low = (int)_lowBat.Value;
-            ushort idle = (ushort)_idle.Value;
-            DeviceResult r = await RunOnDeviceAsync("apply-power", delegate(Rz2.IRzDevice dev)
-            {
-                dev.SetLowBattery(low);
-                dev.SetIdleTime(idle);
-                return DeviceResult.Success("done");
-            });
-            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
-            MessageBox.Show("Power settings written (global).");
-        }
+        // ApplyPower() (the old Device > Power sub-tab's write path, without read-back) is gone:
+        // 1.8.0 merged that sub-tab into "Power & battery", whose Apply button calls the
+        // verifying ApplyPowerTab() instead.
 
         // =====================================================================================
         // Lighting: one record per profile, addressed by the slot byte (docs/RGB-MEKENIZMA.md)
@@ -3568,10 +3815,14 @@ namespace Rz3
             FinishApplyLightingUi(slot, zoneSel, payload, brightness, ok, bad, confirmed, missing);
         }
 
-        async void ApplyLighting()
+        async void ApplyLighting() { await ApplyLightingCore(false); }
+
+        // Awaitable core (1.8.1): SaveAll runs the same write quietly and reports once at the
+        // end; the tab's own Apply button runs it with its dialog.
+        async Task<DeviceResult> ApplyLightingCore(bool quiet)
         {
-            if (_lab) { ApplyLightingRaw(); return; }
-            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            if (_lab) { ApplyLightingRaw(); return DeviceResult.Success("done"); }
+            if (_dev == null) { if (!quiet) MessageBox.Show("Device not connected."); return DeviceResult.Fail("no device"); }
             byte slot = (_rgbLive != null && _rgbLive.Checked) ? RzDevice.LightSlotLive : _profile;
             byte zoneSel = SelectedZone();
             byte[] payload = BuildEffectPayload();
@@ -3585,8 +3836,9 @@ namespace Rz3
                 LightingWriteCore(dev, slot, zoneSel, payload, frame, brightness, skip, out ok, out bad, out confirmed, out missing);
                 return DeviceResult.Success("done");
             });
-            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            if (!r.Ok) { if (!quiet) MessageBox.Show("Error: " + r.Message); return r; }
             FinishApplyLightingUi(slot, zoneSel, payload, brightness, ok, bad, confirmed, missing);
+            return DeviceResult.Success("done");
         }
 
         async void ApplyPreset()
@@ -3671,7 +3923,7 @@ namespace Rz3
 
         Button BattColourButton(string text, string key, Control parent)
         {
-            Button b = new Button { Text = text, Width = 100, Height = 22, Margin = new Padding(0, 2, 6, 0) };
+            Button b = new Button { Text = text, Width = 100, Height = 22, Margin = new Padding(0, 2, 6, 0), Tag = "The LED colour while the battery is '" + text.ToLower() + "'. Click to pick a different one." };
             byte[] payload;
             Color c = SystemColors.Control;
             if (BattColoursFor(_battEditing).TryGetValue(key, out payload) && payload.Length >= 7)
@@ -3790,7 +4042,6 @@ namespace Rz3
             if (_bright != null) _bright.Enabled = !zoneOwned;
             if (_colorBtn != null) _colorBtn.Enabled = !zoneOwned;
             if (_rgbPreset != null) _rgbPreset.Enabled = !zoneOwned;
-            if (_zoneBattGo != null) _zoneBattGo.Visible = zoneOwned || (all && anyOwned);
 
             if (_zoneBattNote == null) return;
             if (!on) _zoneBattNote.Text = "Battery colours are off: every LED follows this profile's stored colour.";
@@ -3866,9 +4117,9 @@ namespace Rz3
         void AdoptBattZoneCheckboxes()
         {
             int mask = BattMaskFor(_battEditing);
-            _battZoneWheel = new CheckBox { Text = "Scroll wheel", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 1) != 0 };
-            _battZoneLogo = new CheckBox { Text = "Logo", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 2) != 0 };
-            _battZoneBase = new CheckBox { Text = "Base light", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 4) != 0 };
+            _battZoneWheel = new CheckBox { Text = "Scroll wheel", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 1) != 0, Tag = "Which LEDs the battery ramp controls. Unticked LEDs keep the selected profile's own stored colour." };
+            _battZoneLogo = new CheckBox { Text = "Logo", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 2) != 0, Tag = "Which LEDs the battery ramp controls. Unticked LEDs keep the selected profile's own stored colour." };
+            _battZoneBase = new CheckBox { Text = "Base light", AutoSize = true, Margin = new Padding(0, 6, 14, 0), Checked = (mask & 4) != 0, Tag = "Which LEDs the battery ramp controls. Unticked LEDs keep the selected profile's own stored colour." };
             _battZoneWheel.CheckedChanged += delegate { BattZoneChanged(); };
             _battZoneLogo.CheckedChanged += delegate { BattZoneChanged(); };
             _battZoneBase.CheckedChanged += delegate { BattZoneChanged(); };
@@ -5503,6 +5754,74 @@ namespace Rz3
             LoadMappings();
         }
 
+        // The footer's master action (1.8.1): every tab has its own prominent Apply button;
+        // this one writes them ALL in a single pass, quietly, and reports once. Each part runs
+        // its quiet core - the per-tab dialogs stay with the per-tab buttons.
+        async void SaveAll()
+        {
+            if (_dev == null && !TryReattach())
+            {
+                MessageBox.Show("Device is not attached yet. Plug the mouse back in; the app reconnects on its own.");
+                return;
+            }
+            _status.Text = "Saving all to the mouse...";
+            List<string> done = new List<string>();
+            List<string> failed = new List<string>();
+
+            // 1) Mappings (Buttons tab): only the rows the table marks dirty.
+            List<MapEntry> todo = new List<MapEntry>();
+            List<int> idx = new List<int>();
+            PrepareRows(todo, idx);
+            if (idx.Count > 0)
+            {
+                string failNote = "";
+                bool[] written = null;
+                int ok = 0;
+                DeviceResult r = await RunOnDeviceAsync("save-all-mappings", delegate(Rz2.IRzDevice dev)
+                {
+                    ok = WriteRowsCore(dev, _profile, todo, out written, out failNote);
+                    return DeviceResult.Success("done");
+                });
+                for (int t = 0; t < idx.Count && written != null && t < written.Length; t++)
+                    if (written[t]) _dirty[idx[t]] = false;
+                if (r.Ok)
+                {
+                    if (ok > 0) { done.Add(ok + " mapping" + (ok == 1 ? "" : "s")); LoadMappings(); }
+                    else done.Add("mappings (nothing changed)");
+                }
+                else failed.Add("mappings" + (failNote.Length > 0 ? ": " + failNote : ""));
+            }
+
+            // 2) Profile settings (DPI / polling / debounce / clutch).
+            DeviceResult rp = await ApplyProfileSettingsCore(true);
+            if (rp.Ok) done.Add("DPI / polling"); else failed.Add("profile settings");
+
+            // 3) Scroll feel.
+            DeviceResult rs = await ApplyScrollCore(true);
+            if (rs.Ok) done.Add("scroll feel"); else failed.Add("scroll feel");
+
+            // 4) Power & battery.
+            DeviceResult rpw = await ApplyPowerTabCore(true);
+            if (rpw.Ok) done.Add("power settings"); else failed.Add("power settings");
+
+            // 5) Lighting (profile colour). FinishApplyLightingUi consults _quietApply, so the
+            //    field is raised for the call too.
+            bool qWas = _quietApply;
+            _quietApply = true;
+            DeviceResult rl = await ApplyLightingCore(true);
+            _quietApply = qWas;
+            if (rl.Ok) done.Add("lighting"); else failed.Add("lighting");
+
+            // 6) Host action table (sync, quiet by design).
+            SaveHostTable();
+            done.Add("action table");
+
+            string msg = "Saved to the mouse: " + string.Join(", ", done.ToArray()) + ".";
+            if (failed.Count > 0) msg += "\nCould not write: " + string.Join(", ", failed.ToArray()) + ".";
+            _status.Text = _connText.Length > 0 ? _connText : "Saved all.";
+            MessageBox.Show(msg, "Save all");
+        }
+
         // =====================================================================================
         // Polling: honest measurement
         // =====================================================================================
@@ -6269,6 +6588,11 @@ namespace Rz3
             if (a != null && problem.Length > 0) _hostValue[slot].AccessibleDescription = problem;
             if (_hostTip != null)
             {
+                // Two help mechanisms live here on purpose and answer different questions:
+                // the footer hint bar (1.8.0, wired by HookHovers) explains what a control IS
+                // - static, instant, same for every row. This ToolTip explains what THIS row
+                // currently does - dynamic state ("will not fire", "not bound", what the
+                // trigger sends) that only LoadHostPage knows. Keep both; do not merge them.
                 string tip;
                 if (problem.Length > 0) tip = HostTrigger.Name(slot) + ": " + problem + " - this row will not fire.";
                 else if (unbound) tip = HostTrigger.Name(slot) + ": the action is set, but no button sends this " +
@@ -6336,7 +6660,7 @@ namespace Rz3
         CheckBox _pwDimOnBattery, _pwLightOffOnBattery, _pwNotifyLow;
         TrackBar _pwBatteryBright, _pwAcBright;
         bool _pwProfileSupported;     // does this firmware actually store a power profile?
-        Label _pwStatus, _pwLive, _pwCap, _pwPowerNote;
+        Label _pwStatus, _pwCap, _pwPowerNote;
         System.Windows.Forms.Timer _pwTimer;
 
         // Host-side power policy, stored next to the UI preferences.
@@ -6399,9 +6723,14 @@ namespace Rz3
             catch { }
         }
 
+        // 1.8.0: one power page. It used to exist twice - as the "Power" sub-tab of
+        // "Device (global)" and as this standalone tab - with the tray checkboxes created in
+        // both places (the second assignment orphaned the first pair). The sub-tab is gone; its
+        // live battery label (_charge) and tray hint moved here.
         TabPage BuildPowerPage()
         {
-            TabPage p = new TabPage("Power");
+            TabPage p = new TabPage("Power & battery");
+            p.Name = "tab.power";
             TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(14), AutoScroll = true };
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 260));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -6411,9 +6740,11 @@ namespace Rz3
             for (int i = 0; i < 24; i++) t.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             int row = 0;
 
-            _pwLive = new Label { Text = "", Dock = DockStyle.Fill, Height = 44, TextAlign = ContentAlignment.MiddleLeft };
+            // The live battery label: the worker snapshot (OnSnapshot) and the raw refresh keep
+            // it up to date; LoadPowerTab's RefreshPowerLive writes the same text on demand.
+            _charge = new Label { Text = "", Dock = DockStyle.Fill, Height = 44, TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 10f, FontStyle.Bold) };
             t.Controls.Add(Head("Battery right now", bold), 0, row);
-            t.Controls.Add(_pwLive, 1, row);
+            t.Controls.Add(_charge, 1, row);
             t.RowStyles[row].Height = 46;
             row++;
 
@@ -6424,37 +6755,32 @@ namespace Rz3
             // Real ranges measured on the device (tools8/LimitsProbe.exe):
             //   sleep  : 07/03 stores 10..65535 s exactly (the old 60..900 limit was Rz3's own)
             //   warning: 07/01 stores 5..100 % exactly (the old 5..25 clamp was Rz3's own)
-            _pwSleep = new NumericUpDown { Minimum = 10, Maximum = 3600, Increment = 10, Width = 90, Dock = DockStyle.Left };
+            _pwSleep = new NumericUpDown { Minimum = 10, Maximum = 3600, Increment = 10, Width = 90, Dock = DockStyle.Left, Tag = "How long the mouse waits idle before sleeping. The device stores it exactly (measured 10..65535 s); Rz3 only offers a sane UI range." };
             t.Controls.Add(new Label { Text = "Sleep after (seconds, 10-3600)", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, row);
             t.Controls.Add(_pwSleep, 1, row);
             row++;
 
-            _pwLow = new NumericUpDown { Minimum = 5, Maximum = 100, Increment = 1, Width = 90, Dock = DockStyle.Left };
+            _pwLow = new NumericUpDown { Minimum = 5, Maximum = 100, Increment = 1, Width = 90, Dock = DockStyle.Left, Tag = "Battery percentage at which the mouse warns 'low battery'. Stored in the device (07/01)." };
             t.Controls.Add(new Label { Text = "Low battery warning (%)", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, row);
             t.Controls.Add(_pwLow, 1, row);
             row++;
 
-            _pwProfile = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200, Dock = DockStyle.Left };
+            _pwProfile = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200, Dock = DockStyle.Left, Tag = "The firmware's own power profile (0 = power save, 1 = balanced, 2 = high performance). Disabled when this firmware revision does not store it." };
             _pwProfile.Items.AddRange(new object[] { "0 - Power save", "1 - Balanced", "2 - High performance" });
             t.Controls.Add(new Label { Text = "Device power profile", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft }, 0, row);
             t.Controls.Add(_pwProfile, 1, row);
-            row++;
-
-            // The explanation for a disabled/unreadable control goes on the tab's own status line,
-            // not in an extra table row: the table already fills the visible client area.
-            t.Controls.Add(new Label { Text = "", Dock = DockStyle.Fill, AutoSize = false }, 1, row);
             row++;
 
             t.Controls.Add(Head("While on battery (host behaviour)", bold), 0, row);
             t.Controls.Add(new Label { Text = "", Dock = DockStyle.Fill }, 1, row);
             row++;
 
-            _pwDimOnBattery = new CheckBox { Text = "Dim the lighting on battery", Width = 320, Margin = new Padding(0, 4, 0, 0) };
+            _pwDimOnBattery = new CheckBox { Text = "Dim the lighting on battery", Width = 320, Margin = new Padding(0, 4, 0, 0), Tag = "Rz3 dims the LEDs while the mouse runs on battery (host-side: this firmware has no separate battery-brightness command). Applied immediately." };
             _pwDimOnBattery.CheckedChanged += delegate { _pwPolicy.DimOnBattery = _pwDimOnBattery.Checked; SavePowerPolicy(); ApplyPowerPolicy(true); };
             t.Controls.Add(_pwDimOnBattery, 1, row);
             row++;
 
-            _pwBatteryBright = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 240, Dock = DockStyle.Left };
+            _pwBatteryBright = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 240, Dock = DockStyle.Left, Tag = "LED brightness (%) while the mouse is on battery - host-side behaviour: this firmware has no battery-brightness command of its own." };
             _pwBatteryBright.ValueChanged += delegate
             {
                 _pwPolicy.BatteryBrightness = _pwBatteryBright.Value;
@@ -6464,7 +6790,7 @@ namespace Rz3
             t.Controls.Add(_pwBatteryBright, 1, row);
             row++;
 
-            _pwAcBright = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 240, Dock = DockStyle.Left };
+            _pwAcBright = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, Width = 240, Dock = DockStyle.Left, Tag = "LED brightness (%) while the mouse is plugged in (cable, or dongle at full charge)." };
             _pwAcBright.ValueChanged += delegate
             {
                 _pwPolicy.AcBrightness = _pwAcBright.Value;
@@ -6474,34 +6800,46 @@ namespace Rz3
             t.Controls.Add(_pwAcBright, 1, row);
             row++;
 
-            _pwLightOffOnBattery = new CheckBox { Text = "Turn the lighting off on battery", Width = 320, Margin = new Padding(0, 4, 0, 0) };
+            _pwLightOffOnBattery = new CheckBox { Text = "Turn the lighting off on battery", Width = 320, Margin = new Padding(0, 4, 0, 0), Tag = "Switch the LEDs completely off while the mouse is on battery - the strongest saver. Applied immediately." };
             _pwLightOffOnBattery.CheckedChanged += delegate { _pwPolicy.LightOffOnBattery = _pwLightOffOnBattery.Checked; SavePowerPolicy(); ApplyPowerPolicy(true); };
             t.Controls.Add(_pwLightOffOnBattery, 1, row);
             row++;
 
-            _pwNotifyLow = new CheckBox { Text = "Notify me when the battery gets low", Width = 320, Margin = new Padding(0, 4, 0, 0) };
+            _pwNotifyLow = new CheckBox { Text = "Notify me when the battery gets low", Width = 320, Margin = new Padding(0, 4, 0, 0), Tag = "Show a balloon notification the first time the battery drops below the low-battery warning level." };
             _pwNotifyLow.CheckedChanged += delegate { _pwPolicy.NotifyLow = _pwNotifyLow.Checked; SavePowerPolicy(); };
             t.Controls.Add(_pwNotifyLow, 1, row);
             row++;
 
             t.Controls.Add(Head("Tray", bold), 0, row);
-            t.Controls.Add(new Label { Text = "", Dock = DockStyle.Fill }, 1, row);
+            // The tray explanation rides next to the "Tray" heading (one grey line) instead of
+            // costing its own table row: the page already fills the visible client area and the
+            // layout audit flags anything that overflows it.
+            Label trayHint = new Label
+            {
+                Dock = DockStyle.Fill,
+                ForeColor = SystemColors.GrayText,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Text = "Closing the window parks Rz3 in the tray; the tray menu reopens it, switches these options and sets autostart."
+            };
+            t.Controls.Add(trayHint, 1, row);
             row++;
 
-            _trayBattIcon = new CheckBox { Text = "Show the battery level on the tray icon", Width = 320, Margin = new Padding(0, 4, 0, 0) };
+            _trayBattIcon = new CheckBox { Text = "Show the battery level on the tray icon", Width = 320, Margin = new Padding(0, 4, 0, 0), Tag = "Draw the charge level as a small bar on the tray icon (green / amber / red / blue while charging). The same option is in the tray menu." };
             _trayBattIcon.CheckedChanged += delegate { SetTrayOption(true, _trayBattIcon.Checked); };
             t.Controls.Add(_trayBattIcon, 1, row);
             row++;
 
-            _trayBattTip = new CheckBox { Text = "Show the battery in the tray tooltip", Width = 320, Margin = new Padding(0, 4, 0, 0) };
+            _trayBattTip = new CheckBox { Text = "Show the battery in the tray tooltip", Width = 320, Margin = new Padding(0, 4, 0, 0), Tag = "Put the battery percentage into the tray icon's tooltip text. The same option is in the tray menu." };
             _trayBattTip.CheckedChanged += delegate { SetTrayOption(false, _trayBattTip.Checked); };
             t.Controls.Add(_trayBattTip, 1, row);
             row++;
 
             FlowLayoutPanel buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0), Padding = new Padding(0) };
-            buttons.Controls.Add(MkButton("Apply", delegate { ApplyPowerTab(); }));
-            buttons.Controls.Add(MkButton("Refresh", delegate { LoadPowerTab(); }));
-            buttons.Controls.Add(MkButton("Apply lighting now", delegate { ApplyPowerPolicy(true); }));
+            buttons.Controls.Add(MkPrimary("Apply", "Write sleep time, low-battery warning and power profile into the mouse, then read each value back to verify it.", delegate { ApplyPowerTab(); }));
+            Button refresh = MkButton("Refresh", "Re-read the device-held power settings and the live battery. A failed read disables the control instead of showing a stale value.", delegate { LoadPowerTab(); RefreshBattery(); });
+            buttons.Controls.Add(refresh);
+            buttons.Controls.Add(MkButton("Apply lighting now", "Push the current battery/charging lighting decision to the LEDs immediately, without waiting for the next check interval.", delegate { ApplyPowerPolicy(true); }));
             t.Controls.Add(buttons, 1, row);
             row++;
 
@@ -6703,7 +7041,7 @@ namespace Rz3
 
         void RefreshPowerLive()
         {
-            if (_pwLive == null) return;
+            if (_charge == null) return;
             try
             {
                 int pct = -1;
@@ -6728,7 +7066,7 @@ namespace Rz3
                         link = s.Link;
                     }
                 }
-                _pwLive.Text = (pct >= 0 ? pct + "%  " : "") +
+                _charge.Text = (pct >= 0 ? pct + "%  " : "") +
                     Rz2.RzDevice.ChargeName(st) + "  \u2022  " + Rz2.RzDevice.LinkName(link);
             }
             catch { }
@@ -6737,9 +7075,13 @@ namespace Rz3
         // Writes the three device-held power settings and VERIFIES each one by reading it back.
         // A write that the firmware accepts but does not store used to look successful; now the
         // dialog says what the device actually kept. 1.4: the device work runs on the worker.
-        async void ApplyPowerTab()
+        async void ApplyPowerTab() { await ApplyPowerTabCore(false); }
+
+        // Awaitable core (1.8.1): SaveAll runs the same write quietly and reports once at the
+        // end; the tab's own Apply button runs it with its dialog.
+        async Task<DeviceResult> ApplyPowerTabCore(bool quiet)
         {
-            if (_dev == null) { MessageBox.Show("Device not connected."); return; }
+            if (_dev == null) { if (!quiet) MessageBox.Show("Device not connected."); return DeviceResult.Fail("no device"); }
             bool sleepEnabled = _pwSleep.Enabled;
             ushort wantSleep = sleepEnabled ? (ushort)_pwSleep.Value : (ushort)0;
             bool lowEnabled = _pwLow.Enabled;
@@ -6808,7 +7150,7 @@ namespace Rz3
                 report = sb.ToString();
                 return DeviceResult.Success("done");
             });
-            if (!r.Ok) { MessageBox.Show("Error: " + r.Message); return; }
+            if (!r.Ok) { if (!quiet) MessageBox.Show("Error: " + r.Message); return r; }
 
             // Deferred UI corrections for values the device refused.
             if (sleepEnabled && sleepGot != wantSleep && sleepGot >= 60 && sleepGot <= 900) _pwSleep.Value = sleepGot;
@@ -6824,8 +7166,9 @@ namespace Rz3
             ApplyPowerPolicy(true);
             _pwStatus.Text = "Applied " + DateTime.Now.ToString("HH:mm:ss") +
                 " (" + ok + " verified" + (bad > 0 ? ", " + bad + " failed" : "") + ")";
-            MessageBox.Show(report, "Power settings");
+            if (!quiet) MessageBox.Show(report, "Power settings");
             LoadPowerTab();
+            return DeviceResult.Success("done");
         }
 
         // Host side: apply brightness/lighting according to the AC state, but only when the state
@@ -6903,6 +7246,7 @@ namespace Rz3
         TabPage BuildHostPage()
         {
             TabPage p = new TabPage("Host actions");
+            p.Name = "tab.host";
             TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 7, Padding = new Padding(8), AutoScroll = true };
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 175));
@@ -6945,7 +7289,7 @@ namespace Rz3
 
                 t.Controls.Add(new Label { Text = HostTrigger.Name(slot), TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, row);
 
-                ComboBox k = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+                ComboBox k = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, Tag = "What the trigger does: Run (program / document / URL), Keys (sequence with delays), Text, Hold, Turbo (repeat Hz), Toggle, Media, Power or a Device action (DPI stage, profile switch, lighting)." };
                 k.Items.AddRange(HostKinds.Names);
                 k.SelectedIndex = 0;
                 _hostKind[slot] = k;
@@ -6954,8 +7298,8 @@ namespace Rz3
                 // Value cell: a free text box for most kinds, a pick list for Windows commands
                 // (the user should never have to remember "shell:MyComputerFolder").
                 Panel valueCell = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0) };
-                TextBox v = new TextBox { Dock = DockStyle.Fill };
-                ComboBox wc = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, Visible = false };
+                TextBox v = new TextBox { Dock = DockStyle.Fill, Tag = "The action's value: a program path/URL (admin: elevates), a key sequence (ctrl+shift+esc, win+r wait:400 enter, tab x3), typed text, or a chord. Its shape follows the Action kind." };
+                ComboBox wc = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, Visible = false, Tag = "A Windows command (taskview, thispc, cycleapps, ...) - pick it instead of typing; shown when the Action kind is a Windows command." };
                 for (int wi = 0; wi < WinCommands.Keys.Length; wi++)
                     wc.Items.Add(WinCommands.Names[wi] + "  (" + WinCommands.Keys[wi] + ")");
                 valueCell.Controls.Add(v);
@@ -6965,22 +7309,22 @@ namespace Rz3
                 _hostWinCmd[slot] = wc;
                 t.Controls.Add(valueCell, 2, row);
 
-                NumericUpDown n = new NumericUpDown { Minimum = 1, Maximum = 200, Value = 20, Width = 56 };
+                NumericUpDown n = new NumericUpDown { Minimum = 1, Maximum = 200, Value = 20, Width = 56, Tag = "Turbo repeat rate (Hz) or delay (ms) for the kinds that take a number; the other kinds ignore it." };
                 _hostParam[slot] = n;
                 t.Controls.Add(n, 3, row);
 
-                Button test = new Button { Text = "Test", Width = 54, Height = 22 };
+                Button test = new Button { Text = "Test", Width = 54, Height = 22, Tag = "Fire this row's action once through the engine - the same thing that happens when you press the mouse button bound to this trigger." };
                 test.Click += delegate { TestHostRow(s); };
                 t.Controls.Add(test, 4, row);
 
                 FlowLayoutPanel bindRow = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 1, 0, 0) };
-                ComboBox bind = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 142 };
+                ComboBox bind = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 142, Tag = "Which mouse button sends this trigger: pick the button (normal or Hypershift layer), then press Bind to write the trigger key into it." };
                 for (int m = 0; m < 2; m++)
                     for (int i2 = 0; i2 < MapTable.InputKeys.Length; i2++)
                         bind.Items.Add(MapTable.InputNames[i2] + (m == 0 ? " / normal" : " / Hypershift"));
                 bind.SelectedIndex = 0;
                 _hostBind[slot] = bind;
-                Button bb = new Button { Text = "Bind", Width = 48, Height = 22, Margin = new Padding(2, 1, 0, 0) };
+                Button bb = new Button { Text = "Bind", Width = 48, Height = 22, Margin = new Padding(2, 1, 0, 0), Tag = "Write this trigger key (F13..F24) into the selected mouse button of this profile, on the Buttons tab. The mouse then sends the trigger and Rz3 runs the action above." };
                 bb.Click += delegate { BindHostSlot(s); };
                 bindRow.Controls.Add(bind);
                 bindRow.Controls.Add(bb);
@@ -7018,25 +7362,33 @@ namespace Rz3
                 n.ValueChanged += delegate { if (!_loading) SaveHostRow(s); };
             }
 
-            _hostOn = new CheckBox { Text = "Host engine running", Checked = _hostEnabled, Width = 150, Margin = new Padding(0, 3, 4, 0) };
+            _hostOn = new CheckBox { Text = "Host engine running", Checked = _hostEnabled, Width = 150, Margin = new Padding(0, 3, 4, 0), Tag = "Pause or resume the keyboard-hook engine. Host actions only work while Rz3 is running; with the engine paused the trigger keys do nothing." };
             _hostOn.CheckedChanged += delegate { OnHostToggle(); };
-            _autoStart = new CheckBox { Text = "Start with Windows (tray)", Checked = IsAutoStart(), Width = 190, Margin = new Padding(0, 3, 4, 0) };
+            _autoStart = new CheckBox { Text = "Start with Windows (tray)", Checked = IsAutoStart(), Width = 190, Margin = new Padding(0, 3, 4, 0), Tag = "Add Rz3 to the Windows startup run key: it starts hidden in the tray so the host engine is always alive." };
             _autoStart.CheckedChanged += delegate { OnAutoStartChanged(); };
             FlowLayoutPanel erow1 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0) };
             erow1.Controls.Add(_hostOn);
             erow1.Controls.Add(_autoStart);
-            erow1.Controls.Add(MkButton("Hide to tray", delegate { EnterTray(); }));
-            erow1.Controls.Add(MkButton("Install to %LOCALAPPDATA%", delegate { InstallToLocalAppData(); }));
+            // 1.8.2: "Hide to tray" is gone - closing the window (X) and minimising both park
+            // Rz3 in the tray already, so the button duplicated the window's own gestures.
+            // "Install" is now CONDITIONAL: it only appears when Rz3 runs from a folder Windows
+            // does not treat as installed (RunningFromInstallDir), which is exactly when the
+            // user needs it; the installer does the same job for everyone else.
+            Button install = MkButton("Install to %LOCALAPPDATA%",
+                "Copies Rz3.exe + its icon to the installed folder and points the Start menu and autostart there. The installer does this; the button appears only when Rz3 runs from another folder and autostart or the tray fails.",
+                delegate { InstallToLocalAppData(); });
+            install.Visible = !RunningFromInstallDir();
+            erow1.Controls.Add(install);
             t.Controls.Add(erow1, 0, HostTrigger.Count + 1);
             t.SetColumnSpan(erow1, 6);
 
             FlowLayoutPanel erow2 = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0) };
-            erow2.Controls.Add(MkButton("Save actions", delegate { SaveHostTable(); HostLog("actions saved"); }));
-            erow2.Controls.Add(MkButton("Show engine table", delegate
+            erow2.Controls.Add(MkPrimary("Save actions", "Write the action table to rz3_host.json. (Every change is saved immediately too; this forces it.)", delegate { SaveHostTable(); HostLog("actions saved"); }));
+            erow2.Controls.Add(MkButton("Show engine table", "Show what the running engine currently holds for the active profile - the trigger keys and their actions.", delegate
             {
                 MessageBox.Show(_host != null ? _host.DescribeTable() : "engine not running", "Active profile triggers");
             }));
-            erow2.Controls.Add(MkButton("Show log file", delegate
+            erow2.Controls.Add(MkButton("Show log file", "Open rz3_host.log in Notepad: every host action the engine ran, with its result.", delegate
             {
                 try { System.Diagnostics.Process.Start("notepad.exe", AppPaths.StateFile("rz3_host.log")); }
                 catch { }
@@ -7051,6 +7403,7 @@ namespace Rz3
             Label hint = new Label
             {
                 Dock = DockStyle.Fill,
+                ForeColor = SystemColors.GrayText,
                 Text = "The button sends one spare key (F13..F24) from the firmware; Rz3 turns it into the action above. " +
                        "Sequences, delays, hold, turbo, programs, text and system shortcuts cannot live in the mouse, so " +
                        "they run here - follow the active profile while Rz3 is open." + Environment.NewLine +
@@ -7793,6 +8146,12 @@ namespace Rz3
                 Application.DoEvents();
                 sb.AppendLine("== tab '" + page.Text + "' client=" + page.ClientSize.Width + "x" + page.ClientSize.Height);
                 issues += CheckContainer(page, page.Text, sb);
+            }
+            // 1.8.0: the footer (hint bar + status + action buttons) is audited like a tab.
+            if (_footer != null)
+            {
+                sb.AppendLine("== footer client=" + _footer.ClientSize.Width + "x" + _footer.ClientSize.Height);
+                issues += CheckContainer(_footer, "footer", sb);
             }
             if (_tabs.TabPages.Count > 0) _tabs.SelectedTab = _tabs.TabPages[0];
             Application.DoEvents();
@@ -8623,9 +8982,60 @@ namespace Rz3
                 check("driver: the dark floor is just above zero", darkRep.Skipped && dimWrites == 0);
             }
 
+            // -----------------------------------------------------------------------------
+            // Rz3 1.8.0: footer hover-help invariant. Every button and every switch the user
+            // can click carries its explanation in Tag (HookHovers wires them into the footer
+            // hint bar). A button without a hint is a button the user has to click to discover
+            // - exactly the confusion 1.8.0 was asked to remove. This locks that in: a future
+            // button added without a hint fails the test.
+            // -----------------------------------------------------------------------------
+            {
+                int buttons = 0, hintedButtons = 0, checks = 0, hintedChecks = 0, combos = 0, hintedCombos = 0;
+                List<string> unhinted = new List<string>();
+                CollectHints(this, ref buttons, ref hintedButtons, ref checks, ref hintedChecks, ref combos, ref hintedCombos, unhinted);
+                check("ui: every button carries a hover hint", buttons > 0 && buttons == hintedButtons);
+                check("ui: every switch carries a hover hint", checks > 0 && checks == hintedChecks);
+                check("ui: every combo box carries a hover hint", combos > 0 && combos == hintedCombos);
+                sb.AppendLine("  buttons=" + hintedButtons + "/" + buttons + " switches=" + hintedChecks + "/" + checks +
+                    " combos=" + hintedCombos + "/" + combos +
+                    (unhinted.Count > 0 ? "  unhinted: " + string.Join("; ", unhinted.ToArray()) : ""));
+            }
+
             sb.AppendLine();
             sb.AppendLine("pass=" + pass + " fail=" + fail);
             return sb.ToString();
+        }
+
+        // Walks the control tree counting buttons/checkboxes/combos and the ones whose Tag
+        // carries the hover explanation (the same controls HookHovers wires). Used by LogicTest.
+        static void CollectHints(Control root, ref int buttons, ref int hintedButtons, ref int checks, ref int hintedChecks, ref int combos, ref int hintedCombos, List<string> unhinted)
+        {
+            foreach (Control c in root.Controls)
+            {
+                string hint = c.Tag as string;
+                Button b = c as Button;
+                if (b != null)
+                {
+                    buttons++;
+                    if (hint != null && hint.Length > 0) hintedButtons++;
+                    else unhinted.Add("Button('" + Trim(b.Text, 24) + "')");
+                }
+                CheckBox cb = c as CheckBox;
+                if (cb != null)
+                {
+                    checks++;
+                    if (hint != null && hint.Length > 0) hintedChecks++;
+                    else unhinted.Add("CheckBox('" + Trim(cb.Text, 24) + "')");
+                }
+                ComboBox cx = c as ComboBox;
+                if (cx != null)
+                {
+                    combos++;
+                    if (hint != null && hint.Length > 0) hintedCombos++;
+                    else unhinted.Add("ComboBox('" + Trim(cx.Name, 24) + "')");
+                }
+                if (c.HasChildren) CollectHints(c, ref buttons, ref hintedButtons, ref checks, ref hintedChecks, ref combos, ref hintedCombos, unhinted);
+            }
         }
 
         // 1.4 F1a lab check: exercises DeviceWorker + DeviceProxy against the REAL device. Run

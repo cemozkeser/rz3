@@ -45,15 +45,21 @@ including the button-mapping command Razer never documented. That is documented 
 
 | Area | What Rz3 changes |
 |---|---|
-| **Profiles** | List, activate, create, clone, rename and delete the mouse's onboard profiles (up to 5). |
+| **Profiles** | List, create, clone, rename and delete the mouse's onboard profiles (up to 5). Selecting one **activates** it on the mouse - no separate Activate button. |
 | **Buttons** | Map any of 13 physical inputs, per profile, in two independent layers (normal / Hypershift), to a keyboard key, mouse button, DPI action, profile switch, media key, lighting toggle or side-scroll. |
 | **Host actions** | Anything the firmware *cannot* do — multi-step key sequences, delays, held keys, turbo, toggles, launching programs, typing text, 23 Windows commands — runs on the PC, triggered by a spare key the mouse sends. |
 | **Profile settings** | DPI (per stage), polling rate, and the DPI-clutch value — that one lives in the clutch button's own mapping record, per profile and layer. |
-| **Device (global)** | Scroll feel (tactile / free-spin / micro), acceleration, Smart Reel, power settings — device-wide. |
 | **Lighting** | Per-profile colour: zone, effect (static, breathing, spectrum, wave, reactive glow), direction, speed, brightness; 12 presets, live preview, *Dominant* mode that re-applies Rz3's colour when another RGB program changes it, and **battery colours** (colour follows charging / full / battery level, Hardware-Sync style). |
-| **Power** | Sleep timeout, low-battery warning threshold, live battery and link state. |
+| **Scroll feel** | Scroll feel (tactile / free-spin / micro), acceleration, Smart Reel — device-wide. |
+| **Power & battery** | Sleep timeout, low-battery warning threshold, device power profile, on-battery lighting behaviour, live battery and link state, tray options. |
 | **Tray** | Runs invisibly with a battery gauge in the notification area; optional start with Windows. |
 | **Raw command** | Send any `class/cmd/args` triple to the device and read the reply — the tool used to discover everything above. |
+
+**Hover help:** every button, switch, combo box and input control explains itself in the footer's
+green hint line while the cursor rests on it (and the control highlights), so the wall of buttons
+never has to be clicked to be discovered. The hint line otherwise describes the selected tab, and
+keyboard focus gets the same guide. A logic test locks the invariant: a button, switch or combo
+box added without a hint fails `--logictest`.
 
 **Supported hardware:** Razer Basilisk V3 Pro 35K — USB PIDs `0x00CC` (wired) and `0x00CD`
 (2.4 GHz dongle). Other Razer HID products may work; see [Known limits](#known-limits).
@@ -202,10 +208,11 @@ profiles.
 Host actions require Rz3 to be running; the trigger key on its own does nothing harmful if it
 is not.
 
-### Profile settings and Device (global)
+### Profile settings, Scroll feel and Power & battery
 
 DPI stages and polling rate are per profile; scroll behaviour and power settings are
-device-wide. The DPI-clutch value is per profile **and layer**, because the firmware keeps it
+device-wide (1.8.0: the old *Device (global)* tab kept its *Power* sub-tab beside the
+standalone *Power* tab - one page now owns power, battery and tray options). The DPI-clutch value is per profile **and layer**, because the firmware keeps it
 inside the clutch button's mapping record (`outType 0x06`, `05, x16, y16`) rather than in the
 DPI table — *Apply* writes that record and reads it back before reporting success. Polling rate
 has its own **Measure current rate** button because the firmware echoes back any value it is

@@ -6,7 +6,104 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [1.8.2] — 2026-12-15
+
+### Changed
+
+- **Button audit (the user asked what half of them are for): two are gone, one is
+  conditional.**
+  - *Hide to tray* removed from the Host actions tab: closing the window (X) and
+    minimising both park Rz3 in the tray already, so the button duplicated the
+    window's own gestures.
+  - *Install to %LOCALAPPDATA%* now appears **only when Rz3 runs from a folder
+    Windows does not treat as installed** - exactly when the user needs it; the
+    installer does the same job for everyone else.
+  - *Open Battery colours* removed from the Profile colour page: it only jumped to
+    the sibling sub-tab, and the note under the locked controls already says where
+    to go.
+- **Stale labels fixed:** *Save/Load profile to file* said ".json" but the format is
+  **.rz3p** (name, DPI, polling, both mapping layers); *Clone* claimed it copies
+  lighting, which it does not (it copies mappings, DPI, polling and the name).
+- **The polling diagnostics explain themselves now.** *Measure current rate* (~2.5 s
+  count of real HID reports - the firmware echoes back any id it is given, so the
+  measurement is the only truth about the selected rate) and *Calibrate all ids*
+  (one-time per firmware unit: walks every id ~30 s so the combo and "Stored as"
+  tell the truth for every setting) say what they do and why.
+- **The Raw command tab is framed as the lab page** in its footer hint: it is how
+  every protocol fact in docs/PROTOCOL.md was found; daily use never needs it.
+
+## [1.8.1] — 2026-12-15
+
+### Changed
+
+- **The footer's master button is now "Save all".** The old permanent "Write mappings to
+  device" belonged to the Buttons tab and moved there (as that tab's prominent green
+  primary, next to the "Only rows I changed" filter that also belongs to its table).
+  The footer keeps the two device-level actions - **Save all** (writes every tab's
+  current values to the mouse in one quiet pass, then reports once) and **Reconnect**.
+- **Every tab's backbone button is unmistakable now.** The primary action of each tab
+  (Write mappings, Apply profile settings, Apply scroll settings, Apply lighting,
+  Apply now, Apply power, Save actions, Send) is a bold Razer-green button; secondary
+  buttons keep the neutral flat style. Button widths are measured from their labels
+  with consistent padding instead of a grid of fixed 150 px boxes.
+- **Selecting a profile activates it.** The Profiles tab's "Activate" button is gone:
+  picking a profile in the list writes it to the mouse immediately. A refusal (asleep
+  mouse) lands on the footer status line instead of a dialog, and the [active] markers
+  refresh on success.
+- **Headers tell one story.** The footer carries a bold green "\u25CF Editing: Profile N -
+  name" badge, and the Buttons / Profile settings / Lighting banners all name the edited
+  profile together from the first paint (`UpdateProfileHeaders`). The Lighting banner
+  switches to master language while the Battery colours sub-tab is selected.
+- **The Scroll feel header no longer covers the table.** Its banner was added before
+  the Fill content, so WinForms docked it over the first rows; the content now goes in
+  first and the banner last.
+
+## [1.8.0] — 2026-12-15
+
+### Changed
+
+- **GUI overhaul: the footer became a guide.** A green hint line sits on top of the
+  footer; by default it explains the selected tab, and while the cursor rests on any
+  button, switch, combo box or input control it shows that control's own one-line
+  explanation (kept in the control's `Tag`, wired once by `HookHovers` after all pages
+  exist). Buttons are flat now and highlight with a green tint on hover (colour-swatch
+  buttons keep their swatch). Keyboard focus gets the same guide. A logic test locks the
+  invariant: a button, switch or combo box added without a hint fails `--logictest`.
+- **"Power" existed twice.** The *Device (global)* tab carried a *Power* sub-tab that
+  duplicated the standalone *Power* tab - including re-assigning the tray checkboxes in
+  both places, which orphaned the first pair. The sub-tab is gone: *Device (global)* is
+  now a plain **Scroll feel** tab, and everything power, battery and tray lives in one
+  **Power & battery** tab. The live battery label it shows (`_charge`) is the one the
+  worker snapshot already wrote to.
+- **Tab order follows ownership:** per-profile pages first (Profiles, Buttons, Host
+  actions, Profile settings, Lighting), then the global device pages (Scroll feel,
+  Power & battery), then Raw command.
+- The old sub-tab's unverified *Apply power settings* write path is gone; the merged
+  tab's *Apply* is the verifying `ApplyPowerTab()` (write, read back, report what the
+  device really kept), and its *Refresh* also refreshes the live battery.
+- **The Lighting banner no longer contradicts its own sub-tab.** "Stored inside
+  profile" used to sit above both sub-tabs while *Battery colours* is a master setting;
+  the banner now switches to master language (orange) while that sub-tab is selected.
+- In-page hint labels are grey now (secondary text) and the green/orange ownership
+  banners are bold, so the primary controls stand out.
+
+### Fixed
+
+- The tray checkboxes on *Device (global) > Power* were dead controls: `UpdateTray` and
+  `SyncAutoStartUi` wrote to the Power tab's pair, so the sub-tab pair could show a
+  stale state forever. One pair exists now.
+
+## [1.7.2] — 2026-12-15
+
+### Added
+
+- **Serial number readout (00/82)** in the footer's device-state line.
+
+### Changed
+
+- Consolidates the uncommitted 1.5.0-1.7.1 work: AppPaths settings migration to
+  `%LOCALAPPDATA%\Rz3`, the BatteryColours/BatteryDriver rewrite, the master ramp and
+  the 1.7.1 long-sleep LED-off fix. Logic tests 109 -> 110.
 
 ## [1.7.1] — 2026-12-11
 
